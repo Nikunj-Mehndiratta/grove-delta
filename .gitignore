@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+gpt2/sim_runs/
+gpt2/_smoke_work/
+*.pt
+*.safetensors

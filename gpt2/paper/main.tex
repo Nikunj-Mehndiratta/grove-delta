@@ -1,0 +1,466 @@
+% Grove-Delta paper draft (NeurIPS format). Status: experiments in progress; every number that is not yet measured is
+% typeset with \pending{} and must be filled from results.json before submission. Compile with pdflatex + bibtex
+% (e.g. on Overleaf); neurips_2026.sty in this folder gives the submission layout, without it a plain layout is used.
+\documentclass{article}
+\PassOptionsToPackage{numbers,sort&compress}{natbib}
+\IfFileExists{neurips_2026.sty}{\usepackage{neurips_2026}}{%
+  \usepackage[letterpaper,textwidth=5.5in,textheight=9in]{geometry}\usepackage{lmodern}}
+\makeatletter\@ifpackageloaded{natbib}{}{\usepackage{natbib}}\makeatother
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\newcommand{\pending}[1][pending]{\textcolor{gray}{\textit{#1}}}
+\newcommand{\bpb}{bits per byte}
+
+\title{Grove-Delta: Attention-Free Byte-Level Language Modelling with\\
+Word-Boundary Patches, a Gated Delta-Rule Core and Evolving Vector Memory}
+\author{Anonymous Author(s)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Byte-level language models avoid the brittleness of subword tokenizers, but the strongest recent designs still rely
+on attention somewhere in the stack, and they are usually compared against token models at matched compute rather
+than on literally the same text. We present \emph{Grove-Delta}, a byte-level model with no attention anywhere: hashed
+byte $n$-gram embeddings and a minGRU encoder feed word-boundary patches into a stack of gated delta-rule (Gated
+DeltaNet) blocks, and a minGRU decoder predicts every byte, so time grows linearly with length and inference keeps a
+constant-size state instead of a growing cache. We also introduce two optional vector memories that the model fills as
+it reads, an anchor map and a three-dimensional grid, placed behind a translation layer and a confidence gate, whose
+contents evolve as a tree of versions that are kept, reverted or replaced by mutated branches according to the model's
+own held-out loss. We evaluate under a strict same-data protocol in which every arm is trained on exactly the same
+bytes, in the same order, and scored on the same windows. In a pre-registered falsification study at $\sim$7.5M
+parameters on TinyStories, three of four kill rules fired: coupling a context-mixing compressor into the network did not
+help, and a same-size transformer won at equal training time (0.533 vs.\ 0.601 \bpb{}), although the attention-free
+core caught up at equal data read (0.510 vs.\ 0.516 on training batches after 600\,MB). We therefore carry the plain
+attention-free model forward to a second rung against GPT-2 small (124M) and SpaceByte on 0.5B tokens of OpenWebText,
+with a 16M--124M size ladder, calibration and FLOP accounting. At 124M the model uses the same forward FLOPs per byte
+as GPT-2 small (57.0M vs.\ 56.3M) but currently trains 4.1$\times$ slower on a T4, which we trace to implementation
+efficiency. Rung-2 accuracy results are \pending[in progress].
+\end{abstract}
+
+% =====================================================================================================================
+\section{Introduction}
+% =====================================================================================================================
+
+Subword tokenizers fix a vocabulary before training, split rare words unpredictably and transfer poorly across
+languages and domains. Byte-level models remove the tokenizer but face sequences four to five times longer. The recent
+answer is hierarchy: a light byte-level network groups bytes into patches and a heavier network operates on the
+patches~\citep{yu2023megabyte,slagle2024spacebyte,pagnoni2025blt,hwang2026hnet}. These designs close much of the gap
+to tokenized transformers at matched compute, but all of them keep attention in the patch-level model, so inference
+memory still grows with context.
+
+We ask whether a byte-level model can drop attention entirely and still compete, and we try to answer it with an
+unusually strict protocol. Our contributions are:
+\begin{itemize}
+  \item \textbf{Grove-Delta (B)}, an attention-free byte-level language model: hashed byte $n$-gram embeddings, a
+  minGRU~\citep{feng2024mingru} byte encoder, patches that end at word boundaries, a stack of gated delta-rule
+  blocks~\citep{yang2025gdn} over patches, and a minGRU byte decoder (\S\ref{sec:model}).
+  \item \textbf{Two evolving vector memories (M, G)} that the model fills as it reads, with a fixed write translation, a
+  learned zero-initialised read translation and a confidence gate, and a \emph{memory journal} that keeps, reverts or
+  replaces memory versions according to held-out loss, forming a revertible tree (\S\ref{sec:memory}).
+  \item \textbf{A strict same-data protocol}: every arm, whether it reads GPT-2 tokens or bytes, trains on exactly the same
+  bytes in the same shuffled order, its loss counts exactly the same target bytes, and evaluation windows are shared
+  (\S\ref{sec:protocol}).
+  \item \textbf{A pre-registered falsification study} at $\sim$7.5M parameters with four kill rules, reported in full
+  including the rules that fired (\S\ref{sec:rung1}).
+  \item \textbf{A second rung} against GPT-2 small~\citep{radford2019gpt2} trained with the nanoGPT
+  recipe~\citep{karpathy2022nanogpt} and against SpaceByte~\citep{slagle2024spacebyte}, with a 16M--124M ladder,
+  calibration and FLOP accounting, run entirely on free hardware (\S\ref{sec:rung2}).
+\end{itemize}
+
+% =====================================================================================================================
+\section{Related work}
+% =====================================================================================================================
+
+\paragraph{Byte-level and hierarchical models.} MegaByte~\citep{yu2023megabyte} splits bytes into fixed-size patches
+with a global and a local transformer. SpaceByte~\citep{slagle2024spacebyte} instead runs its large global blocks only
+after ``spacelike'' bytes, roughly at word boundaries, and roughly matches tokenized transformers at fixed compute. The
+Byte Latent Transformer~\citep{pagnoni2025blt} uses entropy-based patches and byte $n$-gram embeddings and reports better
+scaling than tokens at fixed inference cost up to 8B parameters. H-Net~\citep{hwang2026hnet} learns the chunking end to
+end with state-space encoders and decoders. MambaByte~\citep{wang2024mambabyte} applies a selective state-space model
+directly to bytes, and Scratchpad Patching~\citep{zheng2026scratchpad} decouples compute from patch size. Grove-Delta
+shares SpaceByte's word-boundary patching and BLT's hashed $n$-gram embeddings, but has no attention at any level.
+
+\paragraph{Linear attention and the delta rule.} Linear transformers can be read as fast-weight
+programmers~\citep{schlag2021fastweights}; the delta rule updates the fast-weight memory by error
+correction~\citep{yang2024deltanet}, and Gated DeltaNet adds a learned decay~\citep{yang2025gdn}. We use Gated DeltaNet
+blocks as the patch-level core through the flash-linear-attention kernels~\citep{yang2024fla}. minGRU~\citep{feng2024mingru}
+provides a parallel-scan recurrent layer that we use at the byte level.
+
+\paragraph{Memory.} Product-key memories~\citep{lample2019pkm} and memory layers at scale~\citep{berges2025memorylayers}
+add large trainable key--value tables at fixed compute; $k$NN-LM~\citep{khandelwal2020knnlm} and Memorizing
+Transformers~\citep{wu2022memorizing} retrieve from stored past states. Our memories differ in being non-parametric
+state written online from detached activations (online $k$-means in the style of VQ-VAE codebooks~\citep{vandenoord2017vqvae},
+or a trilinear grid as in Instant-NGP~\citep{muller2022instantngp}), and in being governed by an explicit version
+journal with rollback.
+
+\paragraph{Context mixing.} Grove-CM, the compressor used in our first rung, is a byte-level context-mixing model in the
+PAQ family~\citep{mahoney2005cm}: hashed context counters combined by small logistic mixers, trained online.
+
+% =====================================================================================================================
+\section{Model}\label{sec:model}
+% =====================================================================================================================
+
+\paragraph{Byte embeddings.} A window of bytes $x_{1:T}$ is embedded as $e_t = E[x_t] + W_n \sum_{n\in\{3,4,5,6\}}
+H_n[h_n(x_{t-n+1:t})]$, where each $H_n$ is a table of $2^{16}$ rows of dimension 64 indexed by a hash of the $n$ bytes
+ending at $t$, and $W_n$ projects to the model width $d$.
+
+\paragraph{Byte encoder and patches.} One minGRU layer~\citep{feng2024mingru} runs over all bytes,
+$h_t = (1-z_t)\odot h_{t-1} + z_t\odot g(\tilde h_t)$, computed with a log-space parallel scan, and its output is added
+residually to $e_t$. A patch ends at a space or newline or after 8 bytes. The encoder state at the last byte of each
+patch becomes the patch representation $p_j$.
+
+\paragraph{Delta-rule core.} $L$ Gated DeltaNet blocks~\citep{yang2025gdn} process the patch sequence. Each block applies
+short causal convolutions to $q,k,v$, normalises $q$ and $k$, and updates a per-head state
+$S_j = \alpha_j S_{j-1}\,(I - \beta_j k_j k_j^\top) + \beta_j v_j k_j^\top$, reading $o_j = S_j q_j$; a SwiGLU MLP and
+RMSNorm complete the block. The state has constant size per head, so the core needs no cache that grows with context.
+
+\paragraph{Byte decoder.} Each byte receives the output of the last patch that finished at or before it, projected and
+added to its embedding, followed by two minGRU layers and a 256-way head. Position $t$ predicts byte $t{+}1$; because a
+byte only sees finished patches, the model is causal.
+
+\paragraph{Arm C: coupling a compressor.} In the first rung we also test \emph{C}, which adds Grove-CM's per-bit
+predictions as input features and takes the loss after a trainable bitwise mixer of the network's and Grove-CM's bit
+logits. Rule K1 (\S\ref{sec:rung1}) rejected it, and it is not carried forward.
+
+\subsection{Evolving vector memory (arms M and G)}\label{sec:memory}
+
+Arms M and G insert a memory between the patch encoder and the core: $h^{(0)}_j = \mathrm{RMSNorm}(p_j) + m_j$.
+
+\paragraph{Write.} After the core has run, the core output $c_j$ of every real patch is translated into a compact value
+$u_j = W_w c_j \in \mathbb{R}^{128}$ by a fixed random orthonormal projection (the memory receives no gradient, so this
+side is not learned) and filed. In the \textbf{anchor map} (M), $K{=}4096$ keys live in a 128-dimensional space; each
+patch query $q_j=\mathrm{normalise}(W_q p_j)$ is assigned to its nearest key, which moves towards the queries filed there
+(online $k$-means), while the key's value is an exponential moving average of the $u_j$ filed there. In the \textbf{3D
+grid} (G), four heads each hold a $24^3$ grid; a learned projection places each patch at three coordinates per head, and
+the eight surrounding cells are updated with trilinear weights. Writes use detached activations and occur after the
+window's reads, so no patch ever reads memory derived from itself or from later text.
+
+\paragraph{Read.} The anchor map reads the four nearest keys with a softmax over cosine similarity at temperature
+$\tau$; the grid reads the eight surrounding cells per head with trilinear weights, averaged over heads. The result $r_j$
+is translated back by a learned projection initialised to zero and scaled by a confidence gate,
+$m_j = \sigma(w_g^\top f_j + b_g)\, W_o\,\mathrm{RMSNorm}(r_j)$, where $f_j$ summarises match quality (similarity,
+coverage and fill of the cells read). With an empty memory, or before $W_o$ has moved from zero, M and G compute exactly
+what B computes. Headline scores use the memory frozen at the end of training; an additional score lets it keep writing
+while reading the validation text.
+
+\paragraph{The memory journal.} Every $N{=}50$ optimiser steps, before the next batch is trained on, the journal scores
+candidate memory states on part of that batch (text the model has not yet trained on; no extra data is used):
+\emph{keep} the current memory, \emph{revert} to the last accepted version, a \emph{blend} of the two, and two
+\emph{branches}, copies of the memory that have been written from the same patches since the last check with mutated
+settings (write decay, and read temperature for the anchor map). The best candidate becomes the memory; keep, blend or a
+branch is saved as a new accepted version linked to its parent, revert rolls the change back, and two new branches are
+spawned from the winner (Algorithm~\ref{alg:journal}). Every version and decision is logged, and any saved version can be
+restored by hand. The journal never changes the training data or the network weights, so it does not affect the
+fairness of the comparison.
+
+\begin{algorithm}[t]
+\caption{Memory journal check at step $s$ (every $N$ steps).}\label{alg:journal}
+\begin{algorithmic}
+\STATE $\mathcal{B} \leftarrow$ part of the batch for step $s$ (not yet trained on)
+\STATE $C \leftarrow \{\textsc{keep}: \text{memory},\ \textsc{revert}: v_{\text{last}},\ \textsc{blend}: \tfrac12(\text{memory}+v_{\text{last}})\} \cup \{\textsc{branch}_i\}$
+\FORALL{$c \in C$} \STATE $\ell_c \leftarrow$ bits per byte on $\mathcal{B}$ with memory $c$ frozen \ENDFOR
+\STATE $c^\star \leftarrow \arg\min_c \ell_c$; set memory $\leftarrow c^\star$
+\IF{$c^\star \neq \textsc{revert}$} \STATE save $c^\star$ as version $v_{\text{new}}$ with parent $v_{\text{last}}$; $v_{\text{last}} \leftarrow v_{\text{new}}$ \ENDIF
+\STATE spawn branches: copies of $c^\star$ with settings perturbed in log space
+\end{algorithmic}
+\end{algorithm}
+
+% =====================================================================================================================
+\section{Same-data protocol}\label{sec:protocol}
+% =====================================================================================================================
+
+Comparing a token model with a byte model on ``the same data'' is subtle: random offsets drawn with replacement, as in
+nanoGPT, give the two arms different text. We instead tokenize the training text once with GPT-2's BPE and keep the
+identical byte stream alongside it (each document's token bytes must rebuild its UTF-8 exactly; the end-of-text token
+becomes a single byte 0x00). The token stream is cut into chunks of 1{,}025 tokens that share their last token with the
+next chunk. For chunk $k$ the token arm trains on its tokens; byte arms train on bytes $[\mathrm{start}_k,
+\mathrm{end}_{k+1})$ with the loss restricted to exactly the bytes of the token arm's 1{,}024 target tokens. All arms visit
+the chunks in one shared shuffled order (one pass, no repetition), 480 chunks per optimiser step, so after every step
+every arm has been trained on the same text. Evaluation windows are built the same way, so every arm also sees the same
+context for every scored byte, and all scores are reported in bits per byte. Byte windows are capped at 16\,KB; any target
+bytes cut by the cap are counted and reported (none in our tests).
+
+% =====================================================================================================================
+\section{Rung 1: a pre-registered falsification study at 7.5M parameters}\label{sec:rung1}
+% =====================================================================================================================
+
+\paragraph{Setup.} Four arms of about 7.5M dense parameters were trained for 110 minutes each on one T4 GPU on
+TinyStories~\citep{eldan2023tinystories} (a 90\,MB training shard, looped): \textbf{A}, a transformer over a 4{,}096-token
+BPE vocabulary ($d{=}256$, 8 layers); \textbf{B}, Grove-Delta ($d{=}256$, 8 delta-rule blocks); \textbf{C}, Grove-Delta
+coupled with Grove-CM; and \textbf{D}, Grove-CM alone. Held-out bits per byte were measured on 4\,MB of validation text.
+Before the run we registered four kill rules (Table~\ref{tab:rules}); each threshold is our own proposal, not a published
+standard.
+
+\begin{table}[t]
+\centering\small
+\caption{Rung-1 kill rules (registered before the run) and outcomes.}\label{tab:rules}
+\begin{tabular}{p{0.9cm}p{7.6cm}p{3.2cm}}
+\toprule
+Rule & Fires if & Outcome \\
+\midrule
+K1 & C's held-out bpb is not at least 3\% below the better of B and D & \textbf{fired} (C 3.2\% worse than B) \\
+K2 & C is $>$3\% worse than A on bpb \emph{and} $>$0.5 worse on judged consistency & \textbf{fired} \\
+K3 & C's judged consistency is below 5/10 while A's is at least 5/10 & \textbf{fired} (4.78 vs.\ 6.93) \\
+K4 & C learning online is not at least 3\% better than C frozen on a shifted domain & passed (+43\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering\small
+\caption{Rung 1 (TinyStories, 110 minutes per arm on one T4). Left: held-out bits per byte and data read. Right:
+training-batch bits per byte at equal data read (all arms loop over the same 90\,MB, so 600\,MB is about 6.6 passes).}
+\label{tab:rung1}
+\begin{tabular}{lccc}
+\toprule
+Arm & Held-out bpb & MB read & KB/s \\
+\midrule
+A transformer & \textbf{0.533} & 2{,}385 & 362 \\
+B Grove-Delta & 0.601 & 691 & 105 \\
+C B + Grove-CM & 0.620 & 619 & 94 \\
+D Grove-CM & 1.160 & 100 & online \\
+\bottomrule
+\end{tabular}\quad
+\begin{tabular}{lccc}
+\toprule
+MB read & A & B & C \\
+\midrule
+50 & 0.745 & 0.894 & 0.836 \\
+100 & 0.645 & 0.753 & 0.748 \\
+200 & 0.583 & 0.650 & 0.655 \\
+400 & 0.535 & 0.560 & 0.563 \\
+600 & 0.516 & \textbf{0.510} & 0.521 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Results.} At equal training time the transformer wins clearly (Table~\ref{tab:rung1}, left), but it read
+3.5$\times$ more text in that time. At equal data read, B starts behind and catches up: by about 600\,MB its
+training-batch loss matches the transformer's (Table~\ref{tab:rung1}, right). These are training-batch numbers, not
+held-out ones. Coupling the compressor into the network (C) made it slightly worse than B, and C's own network head,
+scored without the counters, was weaker still (0.723), so the network had learned to lean on the counters (K1 fired).
+
+\paragraph{Shifted domain and an outer adapter.} On 1\,MB of Wikipedia XML (enwik8), every network failed to
+generalise from children's stories (A 6.34, B 7.33 \bpb{}), while Grove-CM learning online reached 1.91. Placing
+Grove-CM \emph{outside} a frozen B, blended per bit by an online mixer, gave the best of both: 0.589 on TinyStories (B
+alone 0.602) and 1.850 on the shifted text, about 4$\times$ better than B or the transformer, and never worse than the
+better of its two inputs. The same adapter could wrap a transformer; that comparison has not been run.
+
+\paragraph{Generation.} A blind LLM judge (gpt-oss-120b) scored 400 continuations (50 prompts, 2 samples, 4 arms) out of
+10. Consistency: A 6.93 (95\% bootstrap interval 6.64--7.20), B 5.76 (5.37--6.14), C 4.78 (4.40--5.17), D 2.00. B trails
+A clearly at equal time, where A read 3.5$\times$ more text; no equal-data generation comparison exists yet.
+
+\paragraph{Speed.} On a T4, the best B configuration (fused minGRU scan, sort-free pooling, \texttt{torch.compile}) reached
+124\,KB/s against the transformer's 376--386\,KB/s. A GPU profile attributed about 40\% of B's step time to the
+delta-rule kernels (tuned for Ampere and newer, not the T4's Turing architecture) and most of the remainder to many small
+element-wise kernels in the byte-level parts.
+
+\paragraph{What we carry forward.} The rung rejected coupling counters into the network and showed that the
+attention-free core is competitive per byte with a same-size transformer but slower on a T4. We therefore carry
+\textbf{B}, not C, to the second rung, compare at a fixed token budget (so speed becomes a cost question rather than a
+fairness one), and treat Grove-CM as an optional outer adapter.
+
+% =====================================================================================================================
+\section{Rung 2: GPT-2 small, SpaceByte and a size ladder on OpenWebText}\label{sec:rung2}
+% =====================================================================================================================
+
+\paragraph{Data.} OpenWebText~\citep{gokaslan2019openwebtext} as distributed on Hugging Face (80 parquet files; the
+packaging is CC0, the text keeps its original copyright, so we use it for research only). To fit free hardware we read
+whole files in an order fixed by seed 2357, shuffle documents within each file, and hold out 4{,}000 documents from one file
+that training never reads, a deviation from nanoGPT's split of the whole corpus. Every arm trains on the same 0.5B GPT-2
+tokens: 499{,}875{,}841 tokens, 2{,}196{,}352{,}398 bytes (4.394 bytes per token), 450{,}000 documents, 1{,}017 optimiser
+steps. The validation set has 4{,}543{,}505 tokens (19{,}962{,}926 bytes).
+
+\paragraph{Arms.} \textbf{A} is GPT-2 small as nanoGPT trains it (12 layers, 12 heads, width 768, context 1{,}024, tied
+embeddings, no biases); \textbf{R} is OpenAI's released GPT-2 small weights, scored by the same code as a calibration
+row; \textbf{S} is our re-implementation of SpaceByte; \textbf{B} is Grove-Delta; \textbf{M} and \textbf{G} add the anchor
+map and the 3D grid. Every arm is sized to at most GPT-2's dense parameter count at each rung (Table~\ref{tab:sizes});
+hashed $n$-gram rows and memory contents are sparse or non-gradient state and are reported separately. SpaceByte follows
+the paper and its reference implementation (patch starts at the first of each run of spacelike bytes, local blocks of
+half width with sliding-window attention of that width, global blocks over patch starts with zero-padded inputs, pre-LN
+without biases, RoPE~\citep{su2021roformer}, QK-layernorm, equal local and global depth), except that we do not cap the
+number of global positions (so S trains on exactly the same bytes as every other arm), omit learned absolute positions,
+and use GELU and head size 64, which the paper does not specify.
+
+\begin{table}[t]
+\centering\small
+\caption{Rung-2 sizes: dense parameters (millions). A's non-embedding count excludes its token and position tables,
+which dominate GPT-2 at small widths. At every size B also holds 16.8M hashed $n$-gram rows (sparse); at 124M the memory
+contents add 1.05M numbers to M and 7.13M to G.}\label{tab:sizes}
+\begin{tabular}{lccccc}
+\toprule
+Rung & A GPT-2 (non-emb.) & S SpaceByte & B Grove-Delta & M & G \\
+\midrule
+16M & 16.29 (3.15) & 15.81 & 15.53 & 15.60 & 15.57 \\
+30M & 30.33 (10.62) & 28.87 & 30.29 & 30.39 & 30.35 \\
+124M & 124.37 (84.95) & 124.10 & 120.52 & 120.72 & 120.63 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Recipe.} All arms share nanoGPT's recipe: AdamW~\citep{loshchilov2019adamw} with $\beta=(0.9,0.95)$, weight
+decay 0.1 on matrices, peak learning rate $6\times10^{-4}$ with cosine decay to $6\times10^{-5}$, gradient clipping at
+1.0, and 491{,}520 tokens (480 chunks) per optimiser step. Warmup is 700 steps as in llm.c's GPT-2
+reproduction~\citep{karpathy2024llmc}, capped at a tenth of the run (101 steps here). Training uses float16 with loss
+scaling on T4 GPUs~\citep{micikevicius2018mixed} (T4s lack bfloat16) and \texttt{torch.compile} for A. Byte arms pack
+length-sorted windows into a per-pass byte budget chosen by a short memory probe. The recipe was tuned for the
+transformer, not for the byte arms, which disadvantages them.
+
+\paragraph{Evaluation.} The headline metric is held-out bits per byte on the OpenWebText validation windows. We also
+report WikiText-103~\citep{merity2017wikitext} bits per byte (and word perplexity derived from it), HellaSwag~\citep{zellers2019hellaswag}
+in llm.c's completion style (accuracy, and length normalisation by bytes so token and byte arms are comparable),
+LAMBADA~\citep{paperno2016lambada} (OpenAI version; greedy accuracy and target bits per byte), calibration (expected
+calibration error before and after temperature scaling~\citep{guo2017calibration}, fitted on 64 validation windows and
+judged on 512 others), and forward FLOPs per byte counted with PyTorch's FLOP counter. For reference, OpenAI's GPT-2 small
+scores a validation loss of 3.12 nats per token on OpenWebText and nanoGPT's 300B-token reproduction about 2.85, as
+reported in the nanoGPT repository~\citep{karpathy2022nanogpt}.
+
+\paragraph{Hypotheses.} We state the following before the rung-2 results are viewed (thresholds are ours):
+\textbf{H1} at equal data, B's held-out bpb is within 3\% of A's at 124M; \textbf{H2} B matches or beats S at equal data;
+\textbf{H3} B's gap to A shrinks from 16M to 124M; \textbf{H4} M or G improves on B by at least 1\% bpb with frozen memory;
+\textbf{H5} the journal's accepted versions outperform rejected ones on held-out text more often than chance;
+\textbf{H6} within a run, B starts behind A at equal data but its per-step gap to A shrinks over training. Because every
+chunk is seen exactly once and both arms train on the same chunks at each step, each step's training loss is measured
+on unseen text, so the per-step gap on identical batches is a paired learning-curve comparison; H6 holds if that gap
+shrinks steadily over the 1{,}017 steps, and fails if it stays constant or widens.
+
+\paragraph{Fairness rules.} Each comparison at a given size runs both arms on the same platform and GPU type, in the
+same number format (float16 with loss scaling everywhere, including A100s), on byte-identical text produced by the same
+seeded reader. Speed options are used only if they compute the same model (checked on the GPU before training), and a
+run that is resumed under newer code keeps the rules it started with.
+
+\begin{table}[t]
+\centering\small
+\caption{Rung 2, measured so far. Forward FLOPs per byte counted at 124M; training time projected from measured T4 step
+times for 0.5B tokens on one T4 (A uses \texttt{torch.compile}).}\label{tab:compute}
+\begin{tabular}{lcccc}
+\toprule
+ & A GPT-2 & S SpaceByte & B Grove-Delta & B / A \\
+\midrule
+Forward MFLOPs per byte (124M) & 56.3 & 96.4 & 57.0 & 1.01$\times$ \\
+T4 hours, 16M & 2.0 & \pending & 13.0 & 6.5$\times$ \\
+T4 hours, 30M & 2.6 & \pending & 17.3 & 6.6$\times$ \\
+T4 hours, 124M & 8.9 & \pending & 37 & 4.1$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering\small
+\caption{Rung-2 accuracy (held-out OpenWebText validation, equal data). To be filled from \texttt{results.json}.}
+\label{tab:rung2}
+\begin{tabular}{llcccc}
+\toprule
+Rung & Arm & OWT val bpb & WikiText-103 bpb & HellaSwag acc / acc\_norm(bytes) & LAMBADA acc \\
+\midrule
+\multirow{5}{*}{16M} & A & \pending & \pending & \pending & \pending \\
+ & S & \pending & \pending & \pending & \pending \\
+ & B & \pending & \pending & \pending & \pending \\
+ & M & \pending & \pending & \pending & \pending \\
+ & G & \pending & \pending & \pending & \pending \\
+\midrule
+\multirow{5}{*}{30M} & A & \pending & \pending & \pending & \pending \\
+ & S & \pending & \pending & \pending & \pending \\
+ & B & \pending & \pending & \pending & \pending \\
+ & M & \pending & \pending & \pending & \pending \\
+ & G & \pending & \pending & \pending & \pending \\
+\midrule
+\multirow{3}{*}{124M} & A & \pending & \pending & \pending & \pending \\
+ & B & \pending & \pending & \pending & \pending \\
+ & R (OpenAI weights) & \pending & \pending & \pending & \pending \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Status.} A first Kaggle session of the ladder (10.8 hours on two T4s) trained B and G at 30M to steps 571 and
+601 of 1{,}017. On identical batches their training losses agree to within 0.01 bits per byte at every step compared
+(1.8201 vs.\ 1.8199 at step 560), G's confidence gate stayed near its initial value (0.505), and the journal's keep,
+revert and blend candidates differed only in the fourth decimal: so far the grid memory has not been used. M failed on a
+16-bit memory-write bug, since fixed. The 124M comparison moves to two A100 GPUs (both arms on the same hardware), the
+ladder continues on Kaggle, and SpaceByte, calibration, FLOP accounting and the evolving memory tree enter in these runs.
+Table~\ref{tab:rung2} and the calibration and journal analyses will be filled from them. We already observe that
+B and GPT-2 use the same forward FLOPs per byte (Table~\ref{tab:compute}), so B's slower training is implementation
+efficiency: in rung 1, about 40\% of B's T4 time went to delta-rule kernels tuned for newer GPUs and much of the rest to
+small byte-level kernels.
+
+% =====================================================================================================================
+\section{Discussion and limitations}
+% =====================================================================================================================
+
+\paragraph{Equal data versus equal compute.} We compare at equal data, which isolates what each architecture learns
+from the same text. The field's norm is equal compute~\citep{slagle2024spacebyte,pagnoni2025blt,hwang2026hnet}; we report
+FLOPs per byte and measured GPU hours so both readings are possible. At equal FLOPs per byte B and GPT-2 are already
+matched; at equal wall-clock time on a T4 they are not, and closing that gap is engineering we have not yet done.
+
+\paragraph{Scale.} Our largest rung is 124M parameters on 0.5B tokens (about 4 tokens per parameter), far below
+compute-optimal training~\citep{hoffmann2022chinchilla} and far below the scale of recent byte-level
+studies~\citep{pagnoni2025blt}. Every size reads the same 0.5B tokens, so the ladder is a model-size curve at fixed data.
+
+\paragraph{Parameter accounting.} At small sizes GPT-2's token table dominates its parameters (about 79\% at 16M), so
+matching total dense parameters gives the byte arms several times more non-embedding weights (about 5$\times$ at 16M,
+1.4$\times$ at 124M). A byte-arm advantage that shrinks with size would therefore be expected even if both scaled alike;
+we report non-embedding counts and compute so the curves can be read on those axes.
+
+\paragraph{Other limitations.} One seed per point; one recipe tuned for the transformer; our validation split differs
+from nanoGPT's; SpaceByte is a re-implementation with stated deviations; the rung-1 generation judge is a single LLM;
+evaluation uses cold windows of one chunk each, which understates what constant-state models can do with longer context.
+
+\paragraph{Broader impact.} The work aims at cheaper, tokenizer-free language models trainable on free hardware. The
+models are small research artefacts trained on web text with its usual biases; we release no generation system.
+
+% =====================================================================================================================
+\section{Conclusion}
+% =====================================================================================================================
+
+Grove-Delta removes attention from a byte-level language model entirely. A pre-registered small-scale study rejected
+coupling a compressor into the network but showed the attention-free core keeping pace with a transformer per byte read.
+At GPT-2 scale it uses the same FLOPs per byte as GPT-2 small; whether it learns as much from the same 0.5B tokens, how it
+compares with SpaceByte, and whether its evolving memories help are the questions the running experiments will answer.
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\appendix
+% =====================================================================================================================
+\section{Reproducibility}
+% =====================================================================================================================
+
+All code is in one repository folder (\texttt{gdelta/gpt2}). The Kaggle notebooks embed the code and need only a T4$\times$2
+accelerator and internet access; training pauses with a checkpoint before Kaggle's 12-hour limit and resumes when the
+previous output is attached. The local test suite covers: byte stream equals token stream; chunk spans; equal trained
+target bytes across arms; pausing and resuming; out-of-memory retry with exact loss normalisation; the Kaggle data
+reader; SpaceByte's patch rule, window attention, causality and padding; and, for both memories, equality with B when
+empty, no within-window leakage, causality, frozen evaluation, checkpointing, training under 16-bit autocast, evolving
+branches and the journal's keep, rollback, promotion and manual revert.
+
+\begin{table}[h]
+\centering\small
+\caption{Shared hyperparameters and their sources.}\label{tab:hparams}
+\begin{tabular}{lll}
+\toprule
+Setting & Value & Source \\
+\midrule
+Optimiser & AdamW, $\beta=(0.9,0.95)$, wd 0.1 on matrices & nanoGPT \\
+Learning rate & $6\times10^{-4}\to6\times10^{-5}$, cosine & nanoGPT \\
+Warmup & $\min(700,\ \text{steps}/10)$ = 101 & llm.c (700), capped \\
+Tokens per step & 491{,}520 (480 chunks $\times$ 1{,}024) & nanoGPT \\
+Steps & 1{,}017 (0.5B tokens) & budget \\
+Gradient clip & 1.0 & nanoGPT \\
+Precision & fp16 + loss scaling (T4) & nanoGPT rule for GPUs without bf16 \\
+Memory journal & every 50 steps, 2 branches, 10 versions kept & ours \\
+Calibration & temperature grid 0.5--2.0, 64 fit / 512 eval windows & ours \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}

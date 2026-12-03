@@ -18,10 +18,15 @@ spending GPU time. Same protocol as the ladder, scaled down:
     python -m gpt2.sim prep                       (from gdelta/; once, a few minutes)
     python -m gpt2.sim run --arm B --seed 0       (one run; writes sim_runs/B_s0.json with the curve and held-out bpb)
     python -m gpt2.sim summary                    (mean +- sd over seeds, paired gaps to A)
+
+Long runs (the fair test, gpt2/build_fair.py): SIM_CKPT_EVERY saves a checkpoint every N steps and a rerun resumes
+from it; SIM_STOP_AT (unix time) pauses at the next checkpoint after that time (exit code 3); SIM_EVAL_EVERY scores
+SIM_EVAL_MID held-out windows every N steps (the held-out curve); SIM_AMP=fp16 trains with float16 autocast on a GPU;
+SIM_A_D gives GPT-2 its own width.
 """
 from __future__ import annotations
 
-import argparse, heapq, html, json, math, os, re, sys, time
+import argparse, contextlib, heapq, html, json, math, os, re, sys, time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -54,8 +59,17 @@ STEPS = int(os.environ.get("SIM_STEPS", "800"))
 LR = float(os.environ.get("SIM_LR", "2e-3"))
 D = int(os.environ.get("SIM_D", "128"))
 EVAL_WINDOWS = int(os.environ.get("SIM_EVAL", "300"))
+A_D = int(os.environ.get("SIM_A_D", "0")) or D               # GPT-2's width (default: the same as Grove's)
+CKPT_EVERY = int(os.environ.get("SIM_CKPT_EVERY", "0"))      # checkpoint every N steps; a rerun resumes (0: off)
+STOP_AT = float(os.environ.get("SIM_STOP_AT", "0"))          # unix time: pause at the next checkpoint after it
+EVAL_EVERY = int(os.environ.get("SIM_EVAL_EVERY", "0"))      # held-out score every N steps (0: only at the end)
+EVAL_MID = int(os.environ.get("SIM_EVAL_MID", "200"))        # windows per mid-run score
+EVAL_FROM = int(os.environ.get("SIM_EVAL_FROM", "0"))        # first held-out window scored (the fair test picks
+                                                             # learning rates on windows apart from the final score's)
 LN2 = math.log(2.0)
 DEV = torch.device("cuda" if torch.cuda.is_available() and os.environ.get("SIM_DEVICE", "") != "cpu" else "cpu")
+AMP = os.environ.get("SIM_AMP", "") == "fp16" and DEV.type == "cuda"   # float16 autocast + loss scaling (GPU only)
+PAUSED = 3                                                   # exit code of a run paused at SIM_STOP_AT
 PAT = re.compile(rb"'(?:s|t|re|ve|m|ll|d)| ?[A-Za-z]+| ?[0-9]+| ?[^\sA-Za-z0-9]+|\s+(?!\S)|\s+")
 
 
@@ -200,13 +214,17 @@ def cmd_prep(a):
     print(f"tokenizer {TOKENIZER}: {len(lens)} tokens in {time.time() - t0:.0f} s")
     for name, txt in (("train", train), ("test", test)):
         if merges is None:
-            ids = []
             sep = txt.endswith(b"\x00")                 # OpenWebText: documents end with a 0 byte; enwik8: one text
-            docs = txt.split(b"\x00")[:-1] if sep else [txt]
-            for d in docs:
-                ids.extend(enc.encode_ordinary(d.decode("utf-8", "ignore")) + ([enc.eot_token] if sep else []))
-            ids = np.array(ids, dtype=np.uint16)
-            txt = b"".join(enc.decode_single_token_bytes(i) if i != enc.eot_token else b"\x00" for i in ids)
+            docs = [d.decode("utf-8", "ignore") for d in (txt.split(b"\x00")[:-1] if sep else [txt])]
+            del txt
+            parts, outs = [], []                        # per-document arrays: a 100M-token Python list needs ~4 GB
+            for j in range(0, len(docs), 4096):
+                chunk = docs[j:j + 4096]
+                for d, ids_d in zip(chunk, enc.encode_ordinary_batch(chunk, num_threads=os.cpu_count() or 4)):
+                    parts.append(np.array(ids_d + ([enc.eot_token] if sep else []), dtype=np.uint16))
+                    outs.append(d.encode("utf-8") + (b"\x00" if sep else b""))   # BPE is lossless: same bytes
+            ids, txt = np.concatenate(parts), b"".join(outs)
+            del parts, outs, docs
         else:
             ids = encode(txt, merges)
         assert int(lens[ids].sum()) == len(txt), "tokens do not cover the bytes"
@@ -224,7 +242,7 @@ def cmd_prep(a):
 
 class Data:
     def __init__(self, name):
-        self.tok = np.load(OUT / f"{name}_tok.npy").astype(np.int64)
+        self.tok = np.load(OUT / f"{name}_tok.npy")                    # (uint16 for GPT-2's tokens: half the memory)
         self.txt = np.frombuffer((OUT / f"{name}.txt").read_bytes(), dtype=np.uint8)
         lens = np.load(OUT / "token_lens.npy")
         self.start = np.r_[0, np.cumsum(lens[self.tok])]            # byte offset of each token
@@ -235,7 +253,7 @@ class Data:
         return s, s + WIN                                           # tokens [s, s+WIN)
 
     def tokens(self, ks):
-        return torch.from_numpy(np.stack([self.tok[slice(*self.window(k))] for k in ks]))
+        return torch.from_numpy(np.stack([self.tok[slice(*self.window(k))] for k in ks]).astype(np.int64))
 
     def bytes_(self, ks):
         """Windows of bytes [start(s), start(s+WIN)); targets are the bytes of tokens s+1..s+WIN-1."""
@@ -270,8 +288,8 @@ def make(arm):
     a_layers = int(os.environ.get("SIM_A_LAYERS", "4"))
     vocab = json.load(open(OUT / "bpe.json"))["vocab"] if (OUT / "bpe.json").exists() else VOCAB
     a_vocab = (vocab + 63) // 64 * 64                                   # padded to a multiple of 64, as nanoGPT
-    A = GPT(GPTConfig(block_size=WIN, vocab_size=a_vocab, n_layer=a_layers, n_head=int(os.environ.get("SIM_A_HEADS", "0")) or max(1, D // 32),
-                      n_embd=D))
+    A = GPT(GPTConfig(block_size=WIN, vocab_size=a_vocab, n_layer=a_layers,
+                      n_head=int(os.environ.get("SIM_A_HEADS", "0")) or max(1, A_D // 32), n_embd=A_D))
     if arm == "A":
         return A
     total = lambda n: sum(p.numel() for p in n.parameters())        # noqa: E731  (lookup tables included)
@@ -297,14 +315,33 @@ def make(arm):
 
 def bits(net, arm, data, ks):
     """Summed bits over the target bytes of windows ks, and the per-target tensors for the curve."""
+    amp = torch.autocast("cuda", dtype=torch.float16) if AMP else contextlib.nullcontext()
     if arm == "A":
         t = data.tokens(ks).to(DEV)
-        lg = net(t[:, :-1])
+        with amp:
+            lg = net(t[:, :-1])
         return F.cross_entropy(lg.reshape(-1, lg.shape[-1]).float(), t[:, 1:].reshape(-1), reduction="sum") / LN2
     x, m = (z.to(DEV) for z in data.bytes_(ks))
-    lg = net(x[:, :-1]).reshape(-1, 256).float()
+    with amp:
+        lg = net(x[:, :-1])
+    lg = lg.reshape(-1, 256).float()
     ce = F.cross_entropy(lg, x[:, 1:].reshape(-1), reduction="none")
     return (ce * m.reshape(-1)).sum() / LN2
+
+
+def evaluate(net, arm, data, n_windows, count=False):
+    """Held-out bits per byte over n_windows windows of data from window EVAL_FROM (the same windows for every arm)."""
+    net.eval()
+    tot, n = 0.0, 0
+    with torch.no_grad():
+        assert EVAL_FROM < data.n, f"SIM_EVAL_FROM={EVAL_FROM} but the held-out text has {data.n} windows"
+        ks_all = list(range(EVAL_FROM, min(EVAL_FROM + n_windows, data.n)))
+        for i in range(0, len(ks_all), 16):
+            ks = ks_all[i:i + 16]
+            tot += bits(net, arm, data, ks).item()
+            n += data.target_bytes(ks)
+    net.train()
+    return (tot / n, n) if count else tot / n
 
 
 def cmd_run(a):
@@ -327,9 +364,35 @@ def cmd_run(a):
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": other, "weight_decay": 0.0}],
                             lr=LR, betas=(0.9, 0.95))
     order = np.random.default_rng(1337).permutation(train.n)       # the same batches for every arm and seed
+    if STEPS * BATCH > train.n:
+        print(f"note: {STEPS * BATCH:,} windows wanted, {train.n:,} in the training text: it repeats "
+              f"({STEPS * BATCH / train.n:.2f} passes)", flush=True)
     warm = max(1, STEPS // 10)
-    curve, t0 = [], time.time()
-    for step in range(STEPS):
+    scaler = torch.amp.GradScaler("cuda") if AMP else None
+    ck = OUT / f"ckpt_{name}_s{seed}.pt"
+    start, curve, evals, spent = 0, [], [], 0.0
+    if CKPT_EVERY and ck.exists():                                  # continue a paused or interrupted run
+        s = torch.load(ck, map_location="cpu", weights_only=False)
+        net.load_state_dict(s["net"])
+        opt.load_state_dict(s["opt"])
+        if scaler is not None and s.get("scaler"):
+            scaler.load_state_dict(s["scaler"])
+        torch.set_rng_state(s["rng"])
+        if DEV.type == "cuda" and s.get("cuda_rng") is not None:
+            torch.cuda.set_rng_state(s["cuda_rng"])
+        start, curve, evals, spent = s["step"], s["curve"], s["evals"], s["seconds"]
+        print(f"{name} s{seed}: resumed at step {start}", flush=True)
+
+    def save(step):
+        tmp = ck.with_suffix(".tmp")
+        torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "step": step, "curve": curve, "evals": evals,
+                    "scaler": scaler.state_dict() if scaler is not None else None, "rng": torch.get_rng_state(),
+                    "cuda_rng": torch.cuda.get_rng_state() if DEV.type == "cuda" else None,
+                    "seconds": spent + time.time() - t0}, tmp)
+        os.replace(tmp, ck)                                         # never a half-written checkpoint
+
+    t0 = time.time()
+    for step in range(start, STEPS):
         lr = LR * (step + 1) / warm if step < warm else \
             0.1 * LR + 0.45 * LR * (1 + math.cos(math.pi * (step - warm) / max(1, STEPS - warm)))
         for g in opt.param_groups:
@@ -340,29 +403,38 @@ def cmd_run(a):
         tot = 0.0
         for j in range(0, len(ks), MICRO or len(ks)):   # gradient accumulation: the same gradient, less memory
             part = bits(net, arm, train, ks[j:j + (MICRO or len(ks))]) / nb
-            part.backward()
+            (scaler.scale(part) if scaler is not None else part).backward()
             tot += part.item()
-        loss = torch.tensor(tot)
+        if scaler is not None:
+            scaler.unscale_(opt)                                    # clip the true gradient
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-        opt.step()
-        curve.append(round(loss.item(), 4))
+        if scaler is not None:
+            scaler.step(opt)
+            scaler.update()
+        else:
+            opt.step()
+        curve.append(round(tot, 4))
         if (step + 1) % 100 == 0:
-            print(f"{arm} s{seed} step {step + 1}/{STEPS} bpb {np.mean(curve[-20:]):.4f} {time.time() - t0:.0f} s",
-                  flush=True)
-    net.eval()
-    tot, n = 0.0, 0
-    with torch.no_grad():
-        ks_all = list(range(min(EVAL_WINDOWS, test.n)))
-        for i in range(0, len(ks_all), 16):
-            ks = ks_all[i:i + 16]
-            tot += bits(net, arm, test, ks).item()
-            n += test.target_bytes(ks)
+            print(f"{arm} s{seed} step {step + 1}/{STEPS} bpb {np.mean(curve[-20:]):.4f} "
+                  f"{spent + time.time() - t0:.0f} s", flush=True)
+        if EVAL_EVERY and (step + 1) % EVAL_EVERY == 0 and step + 1 < STEPS:
+            evals.append((step + 1, round(evaluate(net, arm, test, EVAL_MID), 4)))
+            print(f"{arm} s{seed} step {step + 1} held-out ({EVAL_MID} windows) {evals[-1][1]:.4f}", flush=True)
+        if CKPT_EVERY and (step + 1) % CKPT_EVERY == 0 and step + 1 < STEPS:
+            save(step + 1)
+            if STOP_AT and time.time() > STOP_AT:
+                print(f"{name} s{seed}: paused at step {step + 1} (time limit)", flush=True)
+                sys.exit(PAUSED)
+    test_bpb, n = evaluate(net, arm, test, EVAL_WINDOWS, count=True)
     res = {"arm": name, "ngram_k": NGRAM_K, "ngram_mode": NGRAM_MODE, "seed": seed, "dense_params": net.dense_params(),
            "total_params": sum(p.numel() for p in net.parameters()), "device": str(DEV), "steps": STEPS, "batch": BATCH, "win": WIN,
-           "lr": LR, "d": D, "layers": len(net.blocks) if hasattr(net, "blocks") else len(net.transformer.h),
-           "train_curve": curve, "test_bpb": tot / n, "test_bytes": n, "seconds": time.time() - t0}
+           "lr": LR, "d": A_D if arm == "A" else D, "layers": len(net.blocks) if hasattr(net, "blocks") else len(net.transformer.h),
+           "amp": AMP, "passes": STEPS * BATCH / train.n, "evals": evals, "eval_from": EVAL_FROM,
+           "train_curve": curve, "test_bpb": test_bpb, "test_bytes": n, "seconds": spent + time.time() - t0}
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"{name}_s{seed}.json").write_text(json.dumps(res))
+    if ck.exists():
+        ck.unlink()                                                 # finished: the results file replaces it
     print(f"{name} s{seed}: held-out {res['test_bpb']:.4f} bpb, {res['total_params']:,} params, "
           f"{res['layers']} layers, {res['seconds'] / 60:.1f} min")
 

@@ -15,6 +15,23 @@
 
 Configs 2 (GPT-2 tokenizer), 6 (all five at d = 128) and 7 (Grove and the 4-concatenated-table Grove at 16M) are being rerun: they failed on a tokenizer bug and on GPU memory.
 
+## The ladder's exact 16M models (T4, OpenWebText, GPT-2 tokenizer, ladder parameter rule, 1,024-token windows, ~10M tokens)
+
+| Learning rate | GPT-2 (16.29M) | Best Grove: recall + 4 concatenated tables (32.31M total, 15.5M dense) | Grove − GPT-2 |
+|---|---|---|---|
+| 2e-3 | 1.9353 | **1.7516** | **−0.184** |
+| 6e-4 | 2.0019 | lost (the Colab runtime ended when the browser pane closed) | |
+
+Grove's training curve at lr 2e-3 (recent batches): step 100 → 2.192, 200 → 1.929, 300 → 1.885, 400 → 1.809, 500 → 1.765.
+
+Caveats:
+- Under the ladder's parameter rule, Grove has 32.3M parameters in total against GPT-2's 16.3M. Its hashed tables are not counted, and that rule alone favoured Grove by 0.25 in the d = 128 ablation.
+- The run is short (about 10M tokens, batch 16) and uses one seed.
+
+The next fair test (built: `fair.py`, `fair_test.ipynb`): total-parameter matching at 16M and 32M, ~98M tokens, a
+learning-rate sweep for each model chosen on separate held-out windows, and 2-3 seeds. The 6e-4 point is part of
+covered by the sweep: it widens to 5e-4 if a model's best rate is 1e-3.
+
 ## Reading so far
 
 - **The learning rate is the factor that flips the result.** At GPT-2's 6e-4, Grove falls 0.157 behind, against roughly level at 2e-3. Grove loses 0.31 bpb from the lower rate; GPT-2 loses 0.14.

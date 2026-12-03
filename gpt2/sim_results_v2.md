@@ -62,6 +62,21 @@ Caveats:
 - the sim is still kinder to Grove than the GPU runs;
 - 1B is about 190× beyond the largest point.
 
+## Best versions, both at learning rate 4e-3 (CPU, seed 0, 600 steps, same data as above)
+
+| Arm | Total params | Held-out bpb | vs GPT-2 | Paired train gap at 10 / 25 / 50 / 75 / 100% |
+|---|---|---|---|---|
+| A GPT-2 | 1,868,928 | 2.3130 | — | — |
+| B, 4 concatenated tables | 1,719,440 | 2.1295 | −0.184 | +0.639 / −0.151 / −0.222 / −0.208 / −0.198 |
+| K = B + recall layer, 4 concatenated tables | 1,720,982 | **1.9714** | **−0.342** | +0.372 / −0.291 / −0.344 / −0.321 / −0.299 |
+
+With each model at the better of the learning rates tried, the best Grove beats GPT-2 by 0.18. The recall layer adds another 0.16, and it helps early too (+0.37 vs +0.64 at 10%).
+
+Caveats:
+- one seed;
+- the sim still favours Grove compared with the GPU, where plain Grove ties GPT-2 in the sim but lost by 0.2;
+- Wikipedia prose has many repeated names, which the exact recall layer copies.
+
 ## Next
 
 - Combine: concatenated tables (try 8 slices) + the higher learning rate + arm K (recall layer). Screen in the sim.

@@ -151,7 +151,7 @@ def clean_wiki(t: bytes) -> bytes:
 
 def cmd_prep(a):
     OUT.mkdir(parents=True, exist_ok=True)
-    train = (DATA / "enwik8_20M.train").read_bytes()
+    train = (DATA / os.environ.get("SIM_TRAIN_FILE", "enwik8_20M.train")).read_bytes()   # (scaling: 95 MB)
     test = (DATA / "enwik8.test").read_bytes()
     if CLEAN:
         train, test = clean_wiki(train), clean_wiki(test)

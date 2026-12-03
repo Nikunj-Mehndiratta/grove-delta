@@ -21,7 +21,7 @@ spending GPU time. Same protocol as the ladder, scaled down:
 """
 from __future__ import annotations
 
-import argparse, heapq, json, math, os, re, sys, time
+import argparse, heapq, html, json, math, os, re, sys, time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -30,9 +30,16 @@ import torch
 import torch.nn.functional as F
 
 GD = Path(__file__).resolve().parents[1]
-DATA = GD.parent / "gcm" / "data"
+DATA = Path(os.environ.get("SIM_DATA", GD.parent / "gcm" / "data"))
 OUT = Path(os.environ.get("SIM_DIR", GD / "gpt2" / "sim_runs"))
-VOCAB = int(os.environ.get("SIM_VOCAB", "4096"))
+VOCAB = int(os.environ.get("SIM_VOCAB", "8192"))
+CLEAN = os.environ.get("SIM_CLEAN", "1") == "1"        # strip enwik8's XML / wiki markup, keep the prose
+# Grove's hashed n-gram tables (4 tables x rows x 64): by default sized so they hold as many numbers as GPT-2's token
+# table (VOCAB x D), and both arms are matched on TOTAL parameters, lookup tables included (v1 matched dense
+# parameters only, which left Grove's 16.8M table entries uncounted: 15x the model at this size)
+NGRAM_ROWS = int(os.environ.get("SIM_NGRAM_ROWS", "0"))
+NGRAM_K = int(os.environ.get("SIM_NGRAM_K", "1"))           # smaller tables per order (gpt2/multihash.py), same entries
+NGRAM_MODE = os.environ.get("SIM_NGRAM_MODE", "sum")        # 'sum' (K tables of R/K rows) or 'cat' (K x R x 64/K)
 WIN = int(os.environ.get("SIM_WIN", "256"))           # tokens per window (about 3.3 bytes each on enwik8)
 BATCH = int(os.environ.get("SIM_BATCH", "16"))
 STEPS = int(os.environ.get("SIM_STEPS", "800"))
@@ -40,6 +47,7 @@ LR = float(os.environ.get("SIM_LR", "2e-3"))
 D = int(os.environ.get("SIM_D", "128"))
 EVAL_WINDOWS = int(os.environ.get("SIM_EVAL", "300"))
 LN2 = math.log(2.0)
+DEV = torch.device("cuda" if torch.cuda.is_available() and os.environ.get("SIM_DEVICE", "") != "cpu" else "cpu")
 PAT = re.compile(rb"'(?:s|t|re|ve|m|ll|d)| ?[A-Za-z]+| ?[0-9]+| ?[^\sA-Za-z0-9]+|\s+(?!\S)|\s+")
 
 
@@ -117,10 +125,36 @@ def encode(text: bytes, merges):
     return np.array(out, dtype=np.uint16)
 
 
+def clean_wiki(t: bytes) -> bytes:
+    """enwik8 -> Wikipedia prose: drop XML, templates, tables, references, files, categories and interlanguage links;
+    keep link text; unescape entities."""
+    s = t.decode("utf-8", "ignore")
+    s = re.sub(r"<[^>]*>", " ", s)
+    s = html.unescape(s)
+    s = re.sub(r"<ref[^>]*/>|<ref[^>]*>.*?</ref>", " ", s, flags=re.S)
+    s = re.sub(r"<!--.*?-->", " ", s, flags=re.S)
+    s = re.sub(r"<[^>]*>", " ", s)
+    for _ in range(6):
+        s = re.sub(r"\{\{[^{}]*\}\}", " ", s)
+    s = re.sub(r"\{\|.*?\|\}", " ", s, flags=re.S)
+    s = re.sub(r"\[\[(?:File|Image|Category|[a-z][a-z-]{1,11}):[^\[\]]*(?:\[\[[^\]]*\]\][^\[\]]*)*\]\]", " ", s)
+    s = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", s)
+    s = re.sub(r"\[https?://\S+ ([^\]]*)\]", r"\1", s)
+    s = re.sub(r"https?://\S+", " ", s)
+    s = re.sub(r"'{2,}", "", s)
+    s = re.sub(r"^=+\s*(.*?)\s*=+\s*$", r"\1", s, flags=re.M)
+    s = re.sub(r"^[*#:;]+\s*", "", s, flags=re.M)
+    s = re.sub(r"[ \t]+", " ", s)
+    s = re.sub(r"\n\s*\n+", "\n\n", s)
+    return s.encode("utf-8")
+
+
 def cmd_prep(a):
     OUT.mkdir(parents=True, exist_ok=True)
     train = (DATA / "enwik8_20M.train").read_bytes()
     test = (DATA / "enwik8.test").read_bytes()
+    if CLEAN:
+        train, test = clean_wiki(train), clean_wiki(test)
     t0 = time.time()
     merges = train_bpe(train[:5_000_000], VOCAB)
     print(f"BPE: {len(merges) + 256} tokens in {time.time() - t0:.0f} s")
@@ -189,36 +223,45 @@ def make(arm):
     A = GPT(GPTConfig(block_size=WIN, vocab_size=VOCAB, n_layer=a_layers, n_head=max(1, D // 32), n_embd=D))
     if arm == "A":
         return A
-    limit = A.dense_params()
-    ctor = {"B": lambda L: M.GroveDelta(d=D, layers=L, heads=heads, counters=False),
-            "K": lambda L: GroveDeltaRecall(d=D, layers=L, heads=heads),
-            "P": lambda L: GroveDeltaSlots(d=D, layers=L, heads=heads, slot_dh=32)}[arm]
+    total = lambda n: sum(p.numel() for p in n.parameters())        # noqa: E731  (lookup tables included)
+    limit = total(A)
+    rows = NGRAM_ROWS or max(256, VOCAB * D // (4 * 64))
+    ctor = {"B": lambda L: M.GroveDelta(d=D, layers=L, heads=heads, counters=False, ngram_rows=rows),
+            "K": lambda L: GroveDeltaRecall(d=D, layers=L, heads=heads, ngram_rows=rows),
+            "P": lambda L: GroveDeltaSlots(d=D, layers=L, heads=heads, slot_dh=32, ngram_rows=rows)}[arm]
     L = 1
-    while ctor(L + 1).dense_params() <= limit:          # the ladder rule: never more dense weights than A
+    while total(ctor(L + 1)) <= limit:                  # never more total weights than A (tables included)
         L += 1
     if os.environ.get("SIM_B_LAYERS"):
         L = int(os.environ["SIM_B_LAYERS"])
-    return ctor(L)
+    net = ctor(L)
+    if NGRAM_K > 1 or NGRAM_MODE != "sum":
+        from gpt2.multihash import use_multihash
+        use_multihash(net, NGRAM_K, NGRAM_MODE)
+        assert total(net) == total(ctor(L)), "multi-hash tables must hold the same number of entries"
+    return net
 
 
 def bits(net, arm, data, ks):
     """Summed bits over the target bytes of windows ks, and the per-target tensors for the curve."""
     if arm == "A":
-        t = data.tokens(ks)
+        t = data.tokens(ks).to(DEV)
         lg = net(t[:, :-1])
         return F.cross_entropy(lg.reshape(-1, lg.shape[-1]).float(), t[:, 1:].reshape(-1), reduction="sum") / LN2
-    x, m = data.bytes_(ks)
+    x, m = (z.to(DEV) for z in data.bytes_(ks))
     lg = net(x[:, :-1]).reshape(-1, 256).float()
     ce = F.cross_entropy(lg, x[:, 1:].reshape(-1), reduction="none")
     return (ce * m.reshape(-1)).sum() / LN2
 
 
 def cmd_run(a):
-    arm, seed = a.arm, a.seed
+    arm, seed, name = a.arm, a.seed, a.arm + a.tag
     torch.set_num_threads(a.threads)
     train, test = Data("train"), Data("test")
     torch.manual_seed(seed)
-    net = make(arm)
+    torch.backends.cuda.matmul.allow_tf32 = False           # fp32 everywhere, as on the CPU
+    torch.backends.cudnn.allow_tf32 = False
+    net = make(arm).to(DEV)
     if arm != "A":
         from gdelta import fast, model as M
         from gpt2.models import apply_fast
@@ -257,12 +300,13 @@ def cmd_run(a):
             ks = ks_all[i:i + 16]
             tot += bits(net, arm, test, ks).item()
             n += test.target_bytes(ks)
-    res = {"arm": arm, "seed": seed, "dense_params": net.dense_params(), "steps": STEPS, "batch": BATCH, "win": WIN,
+    res = {"arm": name, "ngram_k": NGRAM_K, "ngram_mode": NGRAM_MODE, "seed": seed, "dense_params": net.dense_params(),
+           "total_params": sum(p.numel() for p in net.parameters()), "device": str(DEV), "steps": STEPS, "batch": BATCH, "win": WIN,
            "lr": LR, "d": D, "layers": len(net.blocks) if hasattr(net, "blocks") else len(net.transformer.h),
            "train_curve": curve, "test_bpb": tot / n, "test_bytes": n, "seconds": time.time() - t0}
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / f"{arm}_s{seed}.json").write_text(json.dumps(res))
-    print(f"{arm} s{seed}: held-out {res['test_bpb']:.4f} bpb, {res['dense_params']:,} params, "
+    (OUT / f"{name}_s{seed}.json").write_text(json.dumps(res))
+    print(f"{name} s{seed}: held-out {res['test_bpb']:.4f} bpb, {res['total_params']:,} params, "
           f"{res['layers']} layers, {res['seconds'] / 60:.1f} min")
 
 
@@ -276,18 +320,20 @@ def cmd_summary(a):
         return
     print(f"{'arm':4} {'seeds':>5} {'params':>10} {'held-out bpb':>18} {'vs A':>9}")
     a_mean = np.mean([r["test_bpb"] for r in runs["A"]]) if "A" in runs else None
-    for arm in sorted(runs, key="ABKPG".find):
+    order = lambda a: ("ABKPG".find(a[0]), a)                       # noqa: E731
+    for arm in sorted(runs, key=order):
         v = np.array([r["test_bpb"] for r in runs[arm]])
         sd = v.std(ddof=1) if len(v) > 1 else float("nan")
         gap = f"{v.mean() - a_mean:+.4f}" if a_mean is not None else "-"
-        print(f"{arm:4} {len(v):>5} {runs[arm][0]['dense_params']:>10,} {v.mean():>10.4f} +- {sd:.4f} {gap:>9}")
+        n = runs[arm][0].get("total_params", runs[arm][0]["dense_params"])
+        print(f"{arm:4} {len(v):>5} {n:>10,} {v.mean():>10.4f} +- {sd:.4f} {gap:>9}")
     if "A" in runs:
         steps = len(runs["A"][0]["train_curve"])
         marks = [int(steps * f) - 1 for f in (0.1, 0.25, 0.5, 0.75, 1.0)]
         A = np.mean([r["train_curve"] for r in runs["A"]], 0)
         sm = lambda c, i: float(np.mean(c[max(0, i - 19): i + 1]))       # noqa: E731
         print("\npaired training gap to A (same batches; mean of 20 steps), at 10/25/50/75/100% of the run:")
-        for arm in sorted(runs, key="ABKPG".find):
+        for arm in sorted(runs, key=order):
             if arm == "A":
                 continue
             C = np.mean([r["train_curve"] for r in runs[arm]], 0)
@@ -302,6 +348,7 @@ def main(argv=None):
     r.add_argument("--arm", required=True, choices=list("ABKP"))
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--threads", type=int, default=4)
+    r.add_argument("--tag", default="", help="suffix for the run name, e.g. _mh4 (results file {arm}{tag}_s{seed})")
     sub.add_parser("summary")
     a = ap.parse_args(argv)
     {"prep": cmd_prep, "run": cmd_run, "summary": cmd_summary}[a.cmd](a)

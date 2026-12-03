@@ -49,6 +49,7 @@ NGRAM_K = int(os.environ.get("SIM_NGRAM_K", "1"))           # smaller tables per
 NGRAM_MODE = os.environ.get("SIM_NGRAM_MODE", "sum")        # 'sum' (K tables of R/K rows) or 'cat' (K x R x 64/K)
 WIN = int(os.environ.get("SIM_WIN", "256"))           # tokens per window (about 3.3 bytes each on enwik8)
 BATCH = int(os.environ.get("SIM_BATCH", "16"))
+MICRO = int(os.environ.get("SIM_MICRO", "0"))          # windows per forward pass (0: the whole batch); same gradient
 STEPS = int(os.environ.get("SIM_STEPS", "800"))
 LR = float(os.environ.get("SIM_LR", "2e-3"))
 D = int(os.environ.get("SIM_D", "128"))
@@ -200,8 +201,10 @@ def cmd_prep(a):
     for name, txt in (("train", train), ("test", test)):
         if merges is None:
             ids = []
-            for d in txt.split(b"\x00")[:-1]:
-                ids.extend(enc.encode_ordinary(d.decode("utf-8", "ignore")) + [enc.eot_token])
+            sep = txt.endswith(b"\x00")                 # OpenWebText: documents end with a 0 byte; enwik8: one text
+            docs = txt.split(b"\x00")[:-1] if sep else [txt]
+            for d in docs:
+                ids.extend(enc.encode_ordinary(d.decode("utf-8", "ignore")) + ([enc.eot_token] if sep else []))
             ids = np.array(ids, dtype=np.uint16)
             txt = b"".join(enc.decode_single_token_bytes(i) if i != enc.eot_token else b"\x00" for i in ids)
         else:
@@ -333,9 +336,13 @@ def cmd_run(a):
             g["lr"] = lr
         ks = order[(step * BATCH) % train.n: (step * BATCH) % train.n + BATCH]
         nb = train.target_bytes(ks)
-        loss = bits(net, arm, train, ks) / nb
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        tot = 0.0
+        for j in range(0, len(ks), MICRO or len(ks)):   # gradient accumulation: the same gradient, less memory
+            part = bits(net, arm, train, ks[j:j + (MICRO or len(ks))]) / nb
+            part.backward()
+            tot += part.item()
+        loss = torch.tensor(tot)
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         opt.step()
         curve.append(round(loss.item(), 4))

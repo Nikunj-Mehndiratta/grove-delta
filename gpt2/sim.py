@@ -38,6 +38,13 @@ CLEAN = os.environ.get("SIM_CLEAN", "1") == "1"        # strip enwik8's XML / wi
 # table (VOCAB x D), and both arms are matched on TOTAL parameters, lookup tables included (v1 matched dense
 # parameters only, which left Grove's 16.8M table entries uncounted: 15x the model at this size)
 NGRAM_ROWS = int(os.environ.get("SIM_NGRAM_ROWS", "0"))
+# switches that move the sim toward the GPU ladder's setup, one at a time (the alignment ablation)
+SOURCE = os.environ.get("SIM_SOURCE", "enwik8")             # 'enwik8' (clean prose) or 'owt' (OpenWebText parquet)
+TOKENIZER = os.environ.get("SIM_TOKENIZER", "bpe")          # 'bpe' (trained here, SIM_VOCAB) or 'gpt2' (tiktoken)
+MATCH = os.environ.get("SIM_MATCH", "total")                # 'total' (tables counted) or 'dense' (the ladder's rule)
+B_HEADS = int(os.environ.get("SIM_B_HEADS", "0"))           # Grove heads (0: d // 64; the ladder used head size 128)
+TRAIN_MB = float(os.environ.get("SIM_TRAIN_MB", "60"))      # OpenWebText training text to keep
+VAL_DOCS = int(os.environ.get("SIM_VAL_DOCS", "2000"))
 NGRAM_K = int(os.environ.get("SIM_NGRAM_K", "1"))           # smaller tables per order (gpt2/multihash.py), same entries
 NGRAM_MODE = os.environ.get("SIM_NGRAM_MODE", "sum")        # 'sum' (K tables of R/K rows) or 'cat' (K x R x 64/K)
 WIN = int(os.environ.get("SIM_WIN", "256"))           # tokens per window (about 3.3 bytes each on enwik8)
@@ -149,25 +156,63 @@ def clean_wiki(t: bytes) -> bytes:
     return s.encode("utf-8")
 
 
+def owt_docs():
+    """OpenWebText documents from parquet files in DATA: owt_train*.parquet for training (up to SIM_TRAIN_MB of text),
+    owt_val.parquet for validation (its first SIM_VAL_DOCS documents). Documents are separated by a 0 byte, as the
+    ladder's byte stream separates them (GPT-2's <|endoftext|>)."""
+    import pandas as pd
+    def take(files, limit_bytes=None, limit_docs=None):
+        out, n = [], 0
+        for f in files:
+            for d in pd.read_parquet(f, columns=["text"])["text"]:
+                b = d.encode("utf-8")
+                out.append(b)
+                n += len(b) + 1
+                if (limit_bytes and n >= limit_bytes) or (limit_docs and len(out) >= limit_docs):
+                    return out
+        return out
+    train = take(sorted(DATA.glob("owt_train*.parquet")), limit_bytes=int(TRAIN_MB * 1e6))
+    val = take([DATA / "owt_val.parquet"], limit_docs=VAL_DOCS)
+    return train, val
+
+
 def cmd_prep(a):
     OUT.mkdir(parents=True, exist_ok=True)
-    train = (DATA / os.environ.get("SIM_TRAIN_FILE", "enwik8_20M.train")).read_bytes()   # (scaling: 95 MB)
-    test = (DATA / "enwik8.test").read_bytes()
-    if CLEAN:
-        train, test = clean_wiki(train), clean_wiki(test)
+    if SOURCE == "owt":
+        train_docs, val_docs = owt_docs()
+        train, test = b"\x00".join(train_docs) + b"\x00", b"\x00".join(val_docs) + b"\x00"
+    else:
+        train = (DATA / os.environ.get("SIM_TRAIN_FILE", "enwik8_20M.train")).read_bytes()   # (scaling: 95 MB)
+        test = (DATA / "enwik8.test").read_bytes()
+        if CLEAN:
+            train, test = clean_wiki(train), clean_wiki(test)
     t0 = time.time()
-    merges = train_bpe(train[:5_000_000], VOCAB)
-    print(f"BPE: {len(merges) + 256} tokens in {time.time() - t0:.0f} s")
-    tb = token_bytes(merges)
-    lens = np.array([len(b) for b in tb], dtype=np.int64)
+    if TOKENIZER == "gpt2":                        # the ladder's tokenizer: GPT-2's 50,257 tokens via tiktoken
+        import tiktoken
+        enc = tiktoken.get_encoding("gpt2")
+        lens = np.array([len(enc.decode_single_token_bytes(i)) for i in range(enc.n_vocab)], dtype=np.int64)
+        lens[enc.eot_token] = 1                    # <|endoftext|> <-> the 0 byte between documents
+        merges = None
+    else:
+        merges = train_bpe(train[:5_000_000], VOCAB)
+        lens = np.array([len(b) for b in token_bytes(merges)], dtype=np.int64)
+    print(f"tokenizer {TOKENIZER}: {len(lens)} tokens in {time.time() - t0:.0f} s")
     for name, txt in (("train", train), ("test", test)):
-        ids = encode(txt, merges)
+        if merges is None:
+            ids = []
+            for d in txt.split(b"\x00")[:-1]:
+                ids.extend(enc.encode_ordinary(d.decode("utf-8", "ignore")) + [enc.eot_token])
+            ids = np.array(ids, dtype=np.uint16)
+            txt = b"".join(enc.decode_single_token_bytes(i) if i != enc.eot_token else b"\x00" for i in ids)
+        else:
+            ids = encode(txt, merges)
         assert int(lens[ids].sum()) == len(txt), "tokens do not cover the bytes"
         np.save(OUT / f"{name}_tok.npy", ids)
         (OUT / f"{name}.txt").write_bytes(txt)
         print(f"{name}: {len(ids):,} tokens, {len(txt):,} bytes ({len(txt) / len(ids):.2f} bytes/token)")
     np.save(OUT / "token_lens.npy", lens)
-    json.dump({"merges": merges, "vocab": VOCAB}, open(OUT / "bpe.json", "w"))
+    json.dump({"merges": merges, "vocab": int(len(lens)), "tokenizer": TOKENIZER, "source": SOURCE},
+              open(OUT / "bpe.json", "w"))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -218,14 +263,19 @@ def make(arm):
     from gpt2.models import GPT, GPTConfig
     from gpt2.recall import GroveDeltaRecall
     from gpt2.slots import GroveDeltaSlots
-    heads = max(1, D // 64)
+    heads = B_HEADS or max(1, D // 64)
     a_layers = int(os.environ.get("SIM_A_LAYERS", "4"))
-    A = GPT(GPTConfig(block_size=WIN, vocab_size=VOCAB, n_layer=a_layers, n_head=max(1, D // 32), n_embd=D))
+    vocab = json.load(open(OUT / "bpe.json"))["vocab"] if (OUT / "bpe.json").exists() else VOCAB
+    a_vocab = (vocab + 63) // 64 * 64                                   # padded to a multiple of 64, as nanoGPT
+    A = GPT(GPTConfig(block_size=WIN, vocab_size=a_vocab, n_layer=a_layers, n_head=int(os.environ.get("SIM_A_HEADS", "0")) or max(1, D // 32),
+                      n_embd=D))
     if arm == "A":
         return A
     total = lambda n: sum(p.numel() for p in n.parameters())        # noqa: E731  (lookup tables included)
+    if MATCH == "dense":                       # the ladder's rule: Grove's dense weights <= GPT-2's, tables not counted
+        total = lambda n: n.dense_params()                              # noqa: E731
     limit = total(A)
-    rows = NGRAM_ROWS or max(256, VOCAB * D // (4 * 64))
+    rows = NGRAM_ROWS or (1 << 16 if MATCH == "dense" else max(256, vocab * D // (4 * 64)))
     ctor = {"B": lambda L: M.GroveDelta(d=D, layers=L, heads=heads, counters=False, ngram_rows=rows),
             "K": lambda L: GroveDeltaRecall(d=D, layers=L, heads=heads, ngram_rows=rows),
             "P": lambda L: GroveDeltaSlots(d=D, layers=L, heads=heads, slot_dh=32, ngram_rows=rows)}[arm]

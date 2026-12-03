@@ -39,6 +39,29 @@ Paired training gap to A (mean of 20 steps) at 10 / 25 / 50 / 75 / 100% of the r
 
    A possible lead: the GPU ladder used GPT-2's tuned rate (6e-4) for both arms, and finding 2 suggests that may have held Grove back. That needs checking on the GPU.
 
+## Scaling sweep (colab_sim_scaling.ipynb, one seed per point, ~1.25 tokens per parameter, 95 MB train text)
+
+| Width | GPT-2 params / bpb | Grove 1 table params / bpb | Grove 4 concat params / bpb |
+|---|---|---|---|
+| 64 | 737,856 / 2.7473 | 712,200 / 2.9115 | 712,200 / 2.7877 |
+| 128 | 1,868,928 / 2.3193 | 1,719,440 / 2.3147 | 1,719,440 / 2.2102 |
+| 192 | 3,393,216 / 2.0881 | 2,948,376 / 2.0861 | 2,948,376 / 2.0129 |
+| 256 | 5,310,720 / 1.9370 | 4,521,888 / 1.9561 | 4,521,888 / 1.9017 |
+
+Power-law fits (bpb ∝ N^slope): GPT-2 −0.177, Grove 1 table −0.217, Grove 4 concat −0.209. The rough extension to
+124M gives 1.104 / 0.934 / 0.930, and to 1B gives 0.763 / 0.593 / 0.601 (`sim_scaling.png`, `sim_scaling_plot.py`).
+
+- At the smallest size, Grove is behind GPT-2: the concatenated version by 0.04, the single table by 0.16.
+- From about 1.7M parameters up, the concatenated version is ahead, even though it has fewer parameters than GPT-2 at each width.
+- Interpolated to 4.5M parameters, GPT-2 is at about 1.991, so the concatenated version is 0.089 better and the single table 0.035 better.
+- Grove's curves fall faster.
+
+Caveats:
+- one seed per point;
+- the learning rate is fixed at 2e-3 at every size;
+- the sim is still kinder to Grove than the GPU runs;
+- 1B is about 190× beyond the largest point.
+
 ## Next
 
 - Combine: concatenated tables (try 8 slices) + the higher learning rate + arm K (recall layer). Screen in the sim.

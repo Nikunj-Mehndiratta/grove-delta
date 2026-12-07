@@ -300,6 +300,8 @@ def make(arm):
     ctor = {"B": lambda L: M.GroveDelta(d=D, layers=L, heads=heads, counters=False, ngram_rows=rows),
             "K": lambda L: GroveDeltaRecall(d=D, layers=L, heads=heads, ngram_rows=rows),
             "P": lambda L: GroveDeltaSlots(d=D, layers=L, heads=heads, slot_dh=32, ngram_rows=rows)}[arm]
+    from gpt2 import improve
+    ctor = improve.wrap_ctor(ctor)                      # gpt2/improve.py switches (no-op when none is set)
     L = 1
     while total(ctor(L + 1)) <= limit:                  # never more total weights than A (tables included)
         L += 1
@@ -324,6 +326,8 @@ def bits(net, arm, data, ks):
     x, m = (z.to(DEV) for z in data.bytes_(ks))
     with amp:
         lg = net(x[:, :-1])
+    from gpt2 import improve
+    improve._AUX["loss"] = improve.aux_bits(net, x, m)  # extra training loss (multi-byte prediction), else None
     lg = lg.reshape(-1, 256).float()
     ce = F.cross_entropy(lg, x[:, 1:].reshape(-1), reduction="none")
     return (ce * m.reshape(-1)).sum() / LN2
@@ -359,10 +363,14 @@ def cmd_run(a):
         # the delta rule as chunked matrix products (fast.gdr_chunk, exact to ~1e-7) instead of a Python loop over
         # every patch, which is what model.py falls back to off the GPU
         M.gated_delta_rule = lambda q, k, v, g, beta, chunk=64: fast.gdr_chunk(q, k, v, g, beta)[0]
-    decay = [p for p in net.parameters() if p.dim() >= 2]
-    other = [p for p in net.parameters() if p.dim() < 2]
-    opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": other, "weight_decay": 0.0}],
-                            lr=LR, betas=(0.9, 0.95))
+    from gpt2 import improve
+    if arm == "A" and not improve.uses_muon():        # GPT-2's own AdamW (Muon arms use make_optimizer)
+        decay = [p for p in net.parameters() if p.dim() >= 2]
+        other = [p for p in net.parameters() if p.dim() < 2]
+        opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": other, "weight_decay": 0.0}],
+                                lr=LR, betas=(0.9, 0.95))
+    else:
+        opt = improve.make_optimizer(net, LR)       # the same AdamW unless an improve.py switch is set
     order = np.random.default_rng(1337).permutation(train.n)       # the same batches for every arm and seed
     if STEPS * BATCH > train.n:
         print(f"note: {STEPS * BATCH:,} windows wanted, {train.n:,} in the training text: it repeats "
@@ -396,20 +404,26 @@ def cmd_run(a):
         lr = LR * (step + 1) / warm if step < warm else \
             0.1 * LR + 0.45 * LR * (1 + math.cos(math.pi * (step - warm) / max(1, STEPS - warm)))
         for g in opt.param_groups:
-            g["lr"] = lr
+            g["lr"] = lr * g.get("lr_mult", 1.0)
         ks = order[(step * BATCH) % train.n: (step * BATCH) % train.n + BATCH]
         nb = train.target_bytes(ks)
         opt.zero_grad(set_to_none=True)
         tot = 0.0
         for j in range(0, len(ks), MICRO or len(ks)):   # gradient accumulation: the same gradient, less memory
             part = bits(net, arm, train, ks[j:j + (MICRO or len(ks))]) / nb
-            (scaler.scale(part) if scaler is not None else part).backward()
+            aux = improve._AUX["loss"] if arm != "A" else None
+            improve._AUX["loss"] = None
+            loss = part if aux is None else part + aux / nb          # the curve records the next-byte loss only
+            (scaler.scale(loss) if scaler is not None else loss).backward()
             tot += part.item()
+        subs = getattr(opt, "opts", [opt])                          # (improve.Combined holds AdamW + Muon)
         if scaler is not None:
-            scaler.unscale_(opt)                                    # clip the true gradient
+            for o in subs:
+                scaler.unscale_(o)                                  # clip the true gradient
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         if scaler is not None:
-            scaler.step(opt)
+            for o in subs:
+                scaler.step(o)
             scaler.update()
         else:
             opt.step()
@@ -429,7 +443,8 @@ def cmd_run(a):
     res = {"arm": name, "ngram_k": NGRAM_K, "ngram_mode": NGRAM_MODE, "seed": seed, "dense_params": net.dense_params(),
            "total_params": sum(p.numel() for p in net.parameters()), "device": str(DEV), "steps": STEPS, "batch": BATCH, "win": WIN,
            "lr": LR, "d": A_D if arm == "A" else D, "layers": len(net.blocks) if hasattr(net, "blocks") else len(net.transformer.h),
-           "amp": AMP, "passes": STEPS * BATCH / train.n, "evals": evals, "eval_from": EVAL_FROM,
+           "amp": AMP, "passes": STEPS * BATCH / train.n, "improve": improve.active(),
+           "heads": B_HEADS or max(1, D // 64), "evals": evals, "eval_from": EVAL_FROM,
            "train_curve": curve, "test_bpb": test_bpb, "test_bytes": n, "seconds": spent + time.time() - t0}
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"{name}_s{seed}.json").write_text(json.dumps(res))

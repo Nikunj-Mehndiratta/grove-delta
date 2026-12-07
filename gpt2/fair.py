@@ -12,6 +12,7 @@ fair.py - the fair GPT-2 vs Grove test: the same rules for both models, nothing 
             the final score never uses
   long run  6,000 steps (~98M tokens) at each model's chosen rate, seeds 0-2 (16m) and 0-1 (32m), scored on held-out
             windows 0-999, with a held-out score every 1,000 steps
+  + Muon    AM GPT-2 and KM Grove with the CPU screen's winners (see ARMS); 16m only by default (--scales 16m,32m)
   recipe    AdamW (0.9, 0.95), weight decay 0.1, clip 1.0, warmup 10% then cosine to 10%; float16 for both models only
             if a 100-step check shows it changes neither (|difference| <= 0.03 bpb) and it is at least 10% faster;
             otherwise float32 for both
@@ -37,12 +38,21 @@ SCALES = {   # both arms of a size share one environment: Grove's size limit is 
     "16m": dict(SIM_D="256", SIM_A_HEADS="4", **GROVE),
     "32m": dict(SIM_D="256", SIM_A_D="384", SIM_A_LAYERS="7", SIM_A_HEADS="6", SIM_NGRAM_ROWS="65536", **GROVE),
 }
-ARMS = ("A", "K")
-NAMES = {"A": "GPT-2", "K": "Grove (recall + 4 concat tables)"}
+# arm -> (sim.py model, tag prefix, extra settings). The "+ Muon" arms add the 2026-12-07 CPU screen's winners
+# (gpt2/improve.py): Muon on the hidden matrices at 5x the AdamW learning rate, so the sweep tunes both; Grove also
+# gets its table optimiser fix (no weight decay on the hashed tables, 3x their learning rate). GPT-2 gets Muon too,
+# so any gain that is only the optimiser shows up on both sides.
+MUON = dict(SIM_MUON_REL="5")
+ARMS = {"A": ("A", "", {}), "AM": ("A", "_muon", MUON),
+        "K": ("K", "", {}), "KM": ("K", "_muon", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3"))}
+NAMES = {"A": "GPT-2", "AM": "GPT-2 + Muon", "K": "Grove (recall + 4 concat tables)",
+         "KM": "Grove + Muon + table optimiser"}
+GAPS = (("K", "A"), ("KM", "AM"), ("KM", "K"), ("AM", "A"))           # (model, reference) pairs in the summary
 LRS = (1e-3, 2e-3, 4e-3)
 MAX_EXTEND = 2
 SWEEP_STEPS, LONG_STEPS = 600, 6000
 SEEDS = {"16m": (0, 1, 2), "32m": (0, 1)}
+DEFAULT_SCALES = "16m"                         # 32m with four arms does not fit one 12-hour Kaggle session
 SELECT = dict(SIM_EVAL="300", SIM_EVAL_FROM="1500")                     # learning-rate choice
 FINAL = dict(SIM_EVAL="1000", SIM_EVAL_FROM="0", SIM_EVAL_EVERY="1000", SIM_EVAL_MID="200")
 AMP_STEPS, AMP_TOL, AMP_SPEEDUP = 100, 0.03, 0.9
@@ -58,16 +68,21 @@ class Job:
     def __init__(self, arm, scale, kind, seed=0, lr=None, steps=None, extra=None):
         self.arm, self.scale, self.kind, self.seed, self.lr = arm, scale, kind, seed, lr
         self.steps = steps or {"sweep": SWEEP_STEPS, "long": LONG_STEPS, "amp32": AMP_STEPS, "amp16": AMP_STEPS}[kind]
-        self.extra = extra or {}
+        self.extra = dict(ARMS[arm][2], **(extra or {}))
         self.tries = 0
 
     @property
+    def sim_arm(self):
+        return ARMS[self.arm][0]
+
+    @property
     def tag(self):
-        return f"_{self.scale}_{self.kind}" + (f"_lr{lr_name(self.lr)}" if self.kind == "sweep" else "")
+        return (f"{ARMS[self.arm][1]}_{self.scale}_{self.kind}"
+                + (f"_lr{lr_name(self.lr)}" if self.kind == "sweep" else ""))
 
     @property
     def name(self):
-        return f"{self.arm}{self.tag}_s{self.seed}"
+        return f"{self.sim_arm}{self.tag}_s{self.seed}"
 
     def __repr__(self):
         return self.name
@@ -137,8 +152,8 @@ class Plan:
         for scale, arm in AMP_CHECK:
             if scale not in self.scales:
                 continue
-            a = res[f"{arm}_{scale}_amp32_s0"]
-            b = res[f"{arm}_{scale}_amp16_s0"]
+            a = res[Job(arm, scale, "amp32").name]
+            b = res[Job(arm, scale, "amp16").name]
             d = b["test_bpb"] - a["test_bpb"]
             ok &= math.isfinite(b["test_bpb"]) and abs(d) <= AMP_TOL
             t32 += a["seconds"]
@@ -220,7 +235,7 @@ def cmd_run(a):
             else:
                 env["CUDA_VISIBLE_DEVICES"] = str(slot)
             log = open(logs / f"{job.name}.log", "a")
-            cmd = [sys.executable, "-m", "gpt2.sim", "run", "--arm", job.arm, "--seed", str(job.seed),
+            cmd = [sys.executable, "-m", "gpt2.sim", "run", "--arm", job.sim_arm, "--seed", str(job.seed),
                    "--threads", str(a.threads), "--tag", job.tag]
             running[slot] = (subprocess.Popen(cmd, cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT), job, log)
             print(f"{(time.time() - t_start) / 3600:5.2f} h  start {job.name} on {slot if slot is not None else 'cpu'}"
@@ -317,15 +332,17 @@ def cmd_summary(a):
                 r0 = rs[0]
                 md.append(f"| {scale} | {NAMES[arm]} | {r0['total_params']:,} | {r0['layers']} | "
                           f"{lr_name(r0['lr'])} | {len(rs)} | {per} | {m:.4f} +- {sd:.4f} |")
-        pa = {r["seed"]: r["test_bpb"] for r in res["A"] if r}
-        pk = {r["seed"]: r["test_bpb"] for r in res["K"] if r}
-        both = sorted(set(pa) & set(pk))
-        if both:
-            m, sd = mean_sd([pk[s] - pa[s] for s in both])
-            out["long"][f"gap_{scale}"] = {"mean": m, "sd": sd, "seeds": both}
-            verdict = "Grove better" if m < 0 else "GPT-2 better"
-            gaps.append(f"\n**{scale}: Grove - GPT-2 = {m:+.4f} bpb** (paired by seed, sd {sd:.4f}, {len(both)} seeds): "
-                        f"{verdict}.")
+        for x, y in GAPS:
+            px = {r["seed"]: r["test_bpb"] for r in res[x] if r}
+            py = {r["seed"]: r["test_bpb"] for r in res[y] if r}
+            both = sorted(set(px) & set(py))
+            if not both:
+                continue
+            m, sd = mean_sd([px[s] - py[s] for s in both])
+            out["long"][f"gap_{x}_vs_{y}_{scale}"] = {"mean": m, "sd": sd, "seeds": both}
+            verdict = f"{NAMES[x]} better" if m < 0 else f"{NAMES[y]} better"
+            gaps.append(f"\n**{scale}: {NAMES[x]} - {NAMES[y]} = {m:+.4f} bpb** (paired by seed, sd {sd:.4f}, "
+                        f"{len(both)} seeds): {verdict}.")
     md += gaps
     curves = [(k, v) for k, v in out["long"].items() if isinstance(v, dict) and v.get("evals")]
     if curves:
@@ -379,7 +396,7 @@ def main(argv=None):
         s.add_argument("--data", required=True, help="sim data folder (after `sim prep`); results go here too")
         if c == "prep":
             s.add_argument("--raw", required=True, help="where the OpenWebText parquet files are downloaded")
-        s.add_argument("--scales", default="16m,32m")
+        s.add_argument("--scales", default=DEFAULT_SCALES)
         s.add_argument("--steps-scale", type=float, default=1.0, help="shrink every run (local tests)")
         s.add_argument("--no-amp-check", action="store_true", help="float32 for both, no float16 check")
         s.add_argument("--set", action="append", default=[], help="override a sim setting, e.g. SIM_WIN=128 (tests)")

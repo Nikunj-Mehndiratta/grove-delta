@@ -7,37 +7,30 @@ from pathlib import Path
 
 COMMIT = sys.argv[1] if len(sys.argv) > 1 else "main"
 
-INTRO = """# Fair test: GPT-2 vs Grove (same rules, nothing uncounted)
+INTRO = """# Fair test: GPT-2 vs Grove, with and without Muon (same rules, nothing uncounted)
 
-The 16M T4 run had the best Grove (recall layer + 4 concatenated hashed tables) at 1.752 bits per byte against
-GPT-2's 1.935. But Grove had 32.3M parameters there against GPT-2's 16.3M (its lookup tables were not counted), the
-run was short (~10M tokens), and it used one seed and one learning rate. This notebook removes all four caveats:
+Four models at 16M total parameters (lookup tables counted), each tuned on its own:
 
-| | GPT-2 | Grove (recall + 4 concat tables) |
+| Model | Shape | Optimiser |
 |---|---|---|
-| 16M size (total parameters, tables counted) | d256, 4 layers: 16.29M | d256, 3 layers: 16.17M |
-| 32M size | d384, 7 layers: 32.10M | d256, 16 layers: 31.44M |
+| GPT-2 | d256, 4 layers: 16.29M | AdamW |
+| GPT-2 + Muon | the same | Muon on hidden matrices (5x the AdamW rate), AdamW on embeddings and head |
+| Grove (recall + 4 concat tables) | d256, 3 layers: 16.17M | AdamW |
+| Grove + Muon + table optimiser | the same | as GPT-2 + Muon, plus no weight decay and 3x rate on the hashed tables |
+
+The Muon and table changes won a CPU screen on 2026-12-07 (-0.065 bits per byte for Grove over 3 seeds). GPT-2 gets
+Muon too, so a gain that only comes from the optimiser shows up on both sides.
 
 - **Same data:** OpenWebText, GPT-2's tokenizer, 1,024-token windows, the same batches in the same order. Grove
   reads the same windows as bytes. Both are scored in bits per byte of the same text.
 - **Tuned for each:** each model picks its own learning rate from the same sweep (1e-3, 2e-3, 4e-3, widened when
-  the best is at an edge), 600 steps each. The rates are chosen on held-out windows that the final score never uses.
-- **Long runs:** 6,000 steps (~98M tokens) at each model's rate. Seeds 0-2 at 16M and 0-1 at 32M. The 16M size
-  runs first.
-- **Precision:** float16 for both only if a 100-step check shows it changes neither and saves time; otherwise
-  float32 for both.
+  the best is at an edge), 600 steps each, chosen on held-out windows that the final score never uses.
+- **Long runs:** 6,000 steps (~98M tokens) at each model's rate, seeds 0-2.
+- **Precision:** float16 for both only if a 100-step check shows it changes neither and saves time.
 
-**Kaggle (recommended: runs in the background, no browser needed).** Settings: Accelerator = **GPU T4 x2**,
-Internet = **On**. Then **Save Version → Save & Run All (Commit)**. A session pauses cleanly at about 11.3 hours.
-To continue: **Add Input → Your Work → this notebook** (its latest output), then Save Version again. Finished runs
-are skipped and paused runs resume from their checkpoints (every 200 steps).
-
-**Colab.** Runtime → Change runtime type → T4 GPU, then Run all, and allow Google Drive (results and checkpoints are
-kept in `MyDrive/grove_fair`). Run all again after a disconnect to continue.
-
-**Results:** `fair_results.md` (in `/kaggle/working/fair/data` or `MyDrive/grove_fair/data`) and
-`fair_results.zip`. Rough cost in float32: about 22 T4-hours, so 1-2 Kaggle sessions on two T4s. The 16M result
-comes first, after about 4 hours.
+**Kaggle:** Accelerator = **GPU T4 x2**, Internet = **On**, then **Save Version -> Save & Run All (Commit)**.
+About 8 hours on two T4s; it pauses cleanly at 11.3 hours if slower. Results: `fair_results.md` and
+`fair_results.zip` in the version's output.
 """
 
 SETUP = r"""

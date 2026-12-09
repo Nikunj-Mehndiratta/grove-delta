@@ -15,12 +15,16 @@ from gpt2.fair import COMMON, SCALES  # noqa: E402  (plain dicts; importing fair
 
 env = dict(COMMON, **SCALES["16m"], SIM_AMP="fp16", SIM_LR="4e-3", SIM_MUON_REL="5", SIM_TABLE_WD="0",
            SIM_TABLE_LR="3", SIM_CKPT_EVERY="0")
-if VAR == "micro16" or VAR.startswith("m16"):
+TOK = VAR.split("_")                     # e.g. "m16c_wpp2": whole batch + compile, two words per patch
+if TOK[0] == "micro16" or TOK[0].startswith("m16"):
     env["SIM_MICRO"] = "16"
+for t in TOK[1:]:
+    if t.startswith("wpp"):
+        env["SIM_WPP"] = t[3:]
 env.update(json.loads(os.environ.get("PROFILE_SET", "{}")))
 os.environ.update(env)
 
-USE_FLA = VAR == "hgrn" or "fla" in VAR
+USE_FLA = VAR == "hgrn" or "fla" in TOK[0]
 if USE_FLA:                                   # flash-linear-attention: the kernels live in the fla-core package
     def _have():
         try:
@@ -51,10 +55,10 @@ if ARM != "A":
     from gdelta import fast, model as M
     from gpt2.models import apply_fast
     import gpt2.recall as R
-    COMPILE = VAR == "compile" or VAR.endswith("c")
+    COMPILE = TOK[0] == "compile" or TOK[0].endswith("c")
     flags = {"pool"} | ({"bucket", "compile"} if COMPILE else set()) | ({"hgrn"} if USE_FLA else set())
     apply_fast(net, flags)
-    if "fla" in VAR:                                                  # fla's fused delta-rule kernel (float16 on a T4)
+    if "fla" in TOK[0]:                                                  # fla's fused delta-rule kernel (float16 on a T4)
         from gpt2.models import enable_fla
         enable_fla()                                                  # model.gated_delta_rule dispatches to it
     else:

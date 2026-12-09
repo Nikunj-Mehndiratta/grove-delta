@@ -284,6 +284,16 @@ def make(arm):
     from gpt2.models import GPT, GPTConfig
     from gpt2.recall import GroveDeltaRecall
     from gpt2.slots import GroveDeltaSlots
+    from gpt2.ultrafast import GroveDeltaRecallUF
+    wpp = int(os.environ.get("SIM_WPP", "1"))                 # words per patch (gpt2/ultrafast.py); 1 = unchanged
+    if wpp > 1 and not getattr(M.boundaries, "wpp", 0):
+        base_bnd = M.boundaries
+
+        def boundaries(x, max_patch=8):
+            bnd = base_bnd(x, max_patch)
+            return bnd & (bnd.long().cumsum(-1) % wpp == 0)
+        boundaries.wpp = wpp
+        M.boundaries = boundaries
     heads = B_HEADS or max(1, D // 64)
     a_layers = int(os.environ.get("SIM_A_LAYERS", "4"))
     vocab = json.load(open(OUT / "bpe.json"))["vocab"] if (OUT / "bpe.json").exists() else VOCAB
@@ -299,6 +309,7 @@ def make(arm):
     rows = NGRAM_ROWS or (1 << 16 if MATCH == "dense" else max(256, vocab * D // (4 * 64)))
     ctor = {"B": lambda L: M.GroveDelta(d=D, layers=L, heads=heads, counters=False, ngram_rows=rows),
             "K": lambda L: GroveDeltaRecall(d=D, layers=L, heads=heads, ngram_rows=rows),
+            "U": lambda L: GroveDeltaRecallUF(d=D, layers=L, heads=heads, ngram_rows=rows),
             "P": lambda L: GroveDeltaSlots(d=D, layers=L, heads=heads, slot_dh=32, ngram_rows=rows)}[arm]
     from gpt2 import improve
     ctor = improve.wrap_ctor(ctor)                      # gpt2/improve.py switches (no-op when none is set)
@@ -359,10 +370,15 @@ def cmd_run(a):
     if arm != "A":
         from gdelta import fast, model as M
         from gpt2.models import apply_fast
-        apply_fast(net, {"pool"})                                     # same maths, sort-free pooling
-        # the delta rule as chunked matrix products (fast.gdr_chunk, exact to ~1e-7) instead of a Python loop over
-        # every patch, which is what model.py falls back to off the GPU
-        M.gated_delta_rule = lambda q, k, v, g, beta, chunk=64: fast.gdr_chunk(q, k, v, g, beta)[0]
+        extra = {f for f in os.environ.get("SIM_FAST", "").split(",") if f}     # e.g. bucket,compile (speed only)
+        apply_fast(net, {"pool"} | (extra - {"fla"}))                 # same maths, sort-free pooling
+        if "fla" in extra:                                            # fla's fused delta-rule kernel (16-bit inputs)
+            from gpt2.models import enable_fla
+            enable_fla()
+        else:
+            # the delta rule as chunked matrix products (fast.gdr_chunk, exact to ~1e-7) instead of a Python loop over
+            # every patch, which is what model.py falls back to off the GPU
+            M.gated_delta_rule = lambda q, k, v, g, beta, chunk=64: fast.gdr_chunk(q, k, v, g, beta)[0]
     from gpt2 import improve
     if arm == "A" and not improve.uses_muon():        # GPT-2's own AdamW (Muon arms use make_optimizer)
         decay = [p for p in net.parameters() if p.dim() >= 2]
@@ -489,7 +505,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("prep")
     r = sub.add_parser("run")
-    r.add_argument("--arm", required=True, choices=list("ABKP"))
+    r.add_argument("--arm", required=True, choices=list("ABKPU"))
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--threads", type=int, default=4)
     r.add_argument("--tag", default="", help="suffix for the run name, e.g. _mh4 (results file {arm}{tag}_s{seed})")

@@ -11,8 +11,14 @@ Grove variants, each timed separately (the speed ideas to test; the first is exa
   base        the fair test
   micro16     the whole batch of 16 in one forward pass (same gradient; fewer, larger kernels)
   compile     torch.compile on the delta-rule blocks and byte-level layers (gpt2/models.py apply_fast "compile")
-  hgrn        the minGRU scans through flash-linear-attention's fused kernel (if it installs)
-  no_recall   the recall layer's match search skipped (attribution only, changes the model)
+  m16c        micro16 + compile
+  m16fla      micro16 + flash-linear-attention's fused kernels: chunk_gated_delta_rule (float16 inputs) for the delta
+              rule and chunk_hgrn for the minGRU scans (installs fla-core)
+  m16flac     m16fla + compile
+  hgrn, no_recall   (v1 only) the fla scans alone; the recall search skipped (attribution, changes the model)
+Every variant starts from the same weights and data; the first batch's bits per byte before training and after the
+timed steps show whether a variant changed the maths (micro16 / compile should match base to rounding; fla runs the
+delta rule in float16, so expect small differences).
 GPT-2 variants: base, micro16.
 
     python -m gpt2.profile_t4 --data /kaggle/working/fair/data          (after: python -m gpt2.fair prep ...)
@@ -34,7 +40,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", required=True)
     ap.add_argument("--steps", type=int, default=10, help="timed steps per variant (after 3 warm-up steps)")
-    ap.add_argument("--variants", default="A:base,A:micro16,K:base,K:micro16,K:compile,K:hgrn,K:no_recall")
+    ap.add_argument("--variants", default="A:base,A:micro16,K:base,K:micro16,K:compile,K:m16c,K:m16fla,K:m16flac")
     ap.add_argument("--set", action="append", default=[], help="override a sim setting (local tests)")
     ap.add_argument("--out", default="profile_t4.json")
     a = ap.parse_args(argv)
@@ -59,13 +65,14 @@ def main(argv=None):
             if not line.startswith("RESULT "):
                 print("   " + line, flush=True)
     print("\n## Seconds per training step (batch 16, float16)\n")
-    print("| Model | Variant | s/step | forward | backward | optimiser | vs fair-test GPT-2 | peak GB |")
-    print("|---|---|---|---|---|---|---|---|")
+    print("| Model | Variant | s/step | forward | backward | optimiser | vs fair-test GPT-2 | peak GB | first-batch bpb: start / after |")
+    print("|---|---|---|---|---|---|---|---|---|")
     ref = results.get("A:base", {}).get("s_step")
     for v, r in results.items():
         rel = f"{r['s_step'] / ref:.2f}x" if ref else ""
         print(f"| {'GPT-2' if v[0] == 'A' else 'Grove'} | {v[2:]} | {r['s_step']:.3f} | {r['s_fwd']:.3f} | "
-              f"{r['s_bwd']:.3f} | {r['s_opt']:.3f} | {rel} | {r['mem_gb']:.1f} |")
+              f"{r['s_bwd']:.3f} | {r['s_opt']:.3f} | {rel} | {r['mem_gb']:.1f} | "
+              f"{r.get('loss0', float('nan')):.5f} / {r.get('loss_after', float('nan')):.5f} |")
     Path(a.out).write_text(json.dumps(results, indent=1))
 
 

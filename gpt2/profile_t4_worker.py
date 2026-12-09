@@ -15,16 +15,25 @@ from gpt2.fair import COMMON, SCALES  # noqa: E402  (plain dicts; importing fair
 
 env = dict(COMMON, **SCALES["16m"], SIM_AMP="fp16", SIM_LR="4e-3", SIM_MUON_REL="5", SIM_TABLE_WD="0",
            SIM_TABLE_LR="3", SIM_CKPT_EVERY="0")
-if VAR == "micro16":
+if VAR == "micro16" or VAR.startswith("m16"):
     env["SIM_MICRO"] = "16"
 env.update(json.loads(os.environ.get("PROFILE_SET", "{}")))
 os.environ.update(env)
 
-if VAR == "hgrn":
-    try:
-        import fla  # noqa: F401
-    except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "flash-linear-attention"], check=True)
+USE_FLA = VAR == "hgrn" or "fla" in VAR
+if USE_FLA:                                   # flash-linear-attention: the kernels live in the fla-core package
+    def _have():
+        try:
+            import fla.ops.gated_delta_rule  # noqa: F401
+            import fla.ops.hgrn  # noqa: F401
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+    if not _have():
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "fla-core", "flash-linear-attention"])
+    if not _have():
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "fla-core"])
+    print("fla available:", _have(), flush=True)
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
@@ -36,14 +45,20 @@ DEV = sim.DEV
 CUDA = DEV.type == "cuda"
 sync = torch.cuda.synchronize if CUDA else (lambda: None)
 
+torch.manual_seed(0)                                                 # the same weights in every variant
 net = sim.make(ARM).to(DEV)
 if ARM != "A":
     from gdelta import fast, model as M
     from gpt2.models import apply_fast
     import gpt2.recall as R
-    flags = {"pool"} | ({"bucket", "compile"} if VAR == "compile" else set()) | ({"hgrn"} if VAR == "hgrn" else set())
+    COMPILE = VAR == "compile" or VAR.endswith("c")
+    flags = {"pool"} | ({"bucket", "compile"} if COMPILE else set()) | ({"hgrn"} if USE_FLA else set())
     apply_fast(net, flags)
-    M.gated_delta_rule = lambda q, k, v, g, beta, chunk=64: fast.gdr_chunk(q, k, v, g, beta)[0]   # as sim.py does
+    if "fla" in VAR:                                                  # fla's fused delta-rule kernel (float16 on a T4)
+        from gpt2.models import enable_fla
+        enable_fla()                                                  # model.gated_delta_rule dispatches to it
+    else:
+        M.gated_delta_rule = lambda q, k, v, g, beta, chunk=64: fast.gdr_chunk(q, k, v, g, beta)[0]   # as sim.py
     if VAR == "no_recall":
         def _none(x, orders=R.ORDERS):
             return torch.full((*x.shape, len(orders)), R.NONE, dtype=torch.long, device=x.device)
@@ -87,6 +102,18 @@ def step(i, times=None):
         times["opt"] += time.perf_counter() - t
 
 
+# the same first batch and weights in every variant: its loss shows whether a speed change also changed the maths
+with torch.no_grad():
+    ks0 = order[:B]
+    loss0 = sum(sim.bits(net, ARM, train, ks0[j:j + 4]).item() for j in range(0, B, 4)) / train.target_bytes(ks0)
+print(f"first-batch bpb with the initial weights: {loss0:.6f}", flush=True)
+
+
+def first_batch_bpb():
+    with torch.no_grad():
+        return sum(sim.bits(net, ARM, train, ks0[j:j + 4]).item() for j in range(0, B, 4)) / train.target_bytes(ks0)
+
+
 for i in range(3):                                                  # warm-up (and compilation)
     step(i)
 if CUDA:
@@ -97,7 +124,9 @@ for i in range(3, 3 + STEPS):
     step(i, times)
 sync()
 s_step = (time.perf_counter() - t0) / STEPS
-res = {"s_step": s_step, "s_fwd": times["fwd"] / STEPS, "s_bwd": times["bwd"] / STEPS, "s_opt": times["opt"] / STEPS,
+loss_after = first_batch_bpb()                                       # after 3 + STEPS training steps
+print(f"first-batch bpb after {3 + STEPS} steps: {loss_after:.6f}", flush=True)
+res = {"loss0": loss0, "loss_after": loss_after, "s_step": s_step, "s_fwd": times["fwd"] / STEPS, "s_bwd": times["bwd"] / STEPS, "s_opt": times["opt"] / STEPS,
        "mem_gb": torch.cuda.max_memory_allocated() / 1e9 if CUDA else 0.0,
        "params": sum(p.numel() for p in net.parameters()), "micro": MICRO}
 

@@ -47,15 +47,20 @@ ARMS = {"A": ("A", "", {}), "AM": ("A", "_muon", MUON),
         "K": ("K", "", {}), "KM": ("K", "_muon", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3")),
         # ultrafast Grove (gpt2/ultrafast.py, the default Grove from 2026-12-09): convolutions instead of per-byte
         # minGRUs, with the T4 profile's speed settings (whole batch per pass, torch.compile; same maths)
-        "UM": ("U", "_muon", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3", SIM_MICRO="16", SIM_FAST="bucket,compile"))}
+        "UM": ("U", "_muon", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3", SIM_MICRO="16", SIM_FAST="bucket,compile")),
+        # Ultrafast+ (2026-12-12 screen winner): 4 delta-rule blocks with the tables refitted to 16M, 128-wide table cells,
+        # position within the patch, and feedback of the model's own previous prediction (gpt2/ultrafast.py)
+        "XM": ("U", "_plus", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3", SIM_MICRO="16", SIM_FAST="bucket,compile",
+                                  SIM_B_LAYERS="4", SIM_FIT_ROWS="1", SIM_NGRAM_DIM="128", SIM_POS="1", SIM_FB="1"))}
 NAMES = {"A": "GPT-2", "AM": "GPT-2 + Muon", "K": "Grove (recall + 4 concat tables)",
-         "KM": "Grove + Muon + table optimiser", "UM": "Grove ultrafast + Muon + table optimiser"}
-GAPS = (("K", "A"), ("KM", "AM"), ("KM", "K"), ("AM", "A"), ("UM", "AM"), ("UM", "KM"))           # (model, reference) pairs in the summary
+         "KM": "Grove + Muon + table optimiser", "UM": "Grove ultrafast + Muon + table optimiser",
+         "XM": "Grove ultrafast+ (4 blocks, wide cells, position, feedback) + Muon"}
+GAPS = (("K", "A"), ("KM", "AM"), ("KM", "K"), ("AM", "A"), ("UM", "AM"), ("UM", "KM"), ("XM", "AM"), ("XM", "UM"))           # (model, reference) pairs in the summary
 LRS = (1e-3, 2e-3, 4e-3)
 MAX_EXTEND = 2
 SWEEP_STEPS, LONG_STEPS = 600, 6000
 SEEDS = {"16m": (0, 1, 2), "32m": (0, 1)}
-DEFAULT_ARMS = "AM,UM"                         # next run: GPT-2 + Muon vs ultrafast Grove + Muon (--arms A,AM,K,KM,UM: all)
+DEFAULT_ARMS = "AM,XM"                         # next run: GPT-2 + Muon vs ultrafast+ Grove + Muon (--arms A,AM,K,KM,UM,XM: all)
 DEFAULT_SCALES = "16m"                         # 32m with four arms does not fit one 12-hour Kaggle session
 SELECT = dict(SIM_EVAL="300", SIM_EVAL_FROM="1500")                     # learning-rate choice
 FINAL = dict(SIM_EVAL="1000", SIM_EVAL_FROM="0", SIM_EVAL_EVERY="1000", SIM_EVAL_MID="200")

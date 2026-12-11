@@ -50,7 +50,7 @@ def main(argv=None):
                     "K:m16c,U:m16c,K:m16c_wpp2 (the fair test's sweep setting at lr 4e-3)")
     a = ap.parse_args(argv)
     results = {}
-    for v in a.variants.split(","):
+    for v in [x for x in a.variants.split(",") if x]:
         arm, var = v.split(":")
         env = dict(os.environ, PYTHONPATH=str(REPO), PROFILE_ARM=arm, PROFILE_VAR=var, PROFILE_STEPS=str(a.steps),
                    PROFILE_SET=json.dumps(dict(kv.split("=", 1) for kv in a.set)), SIM_DIR=str(a.data))
@@ -97,9 +97,19 @@ def sim_env(var: str) -> dict:
     if "fla" in tok[0]:
         fast += ["fla", "hgrn"]
     e["SIM_FAST"] = ",".join(fast)
-    for t in tok[1:]:
+    for t in tok[1:]:                        # _wppN, _LN (N blocks, tables fitted), _w128, _pos, _fb, _sN (N steps)
         if t.startswith("wpp"):
             e["SIM_WPP"] = t[3:]
+        elif t.startswith("L"):
+            e.update(SIM_B_LAYERS=t[1:], SIM_FIT_ROWS="1")
+        elif t.startswith("w"):
+            e["SIM_NGRAM_DIM"] = t[1:]
+        elif t == "pos":
+            e["SIM_POS"] = "1"
+        elif t == "fb":
+            e["SIM_FB"] = "1"
+        elif t.startswith("s"):
+            e["SIM_STEPS"] = t[1:]
     return e
 
 
@@ -142,10 +152,10 @@ def quality(a) -> dict:
             else:
                 tail = (data / f"quality_{arm}_{var}.log").read_text(errors="ignore").strip().splitlines()[-6:]
                 print(f"quality run {v} FAILED: " + " | ".join(tail), flush=True)
-    print("\n## 600-step quality check (lr 4e-3, Muon, float16; held-out windows 1500-1799)\n")
+    print("\n## Quality check (lr 4e-3, Muon, float16; held-out windows 1500-1799; 600 steps unless _sN)\n")
     print("Fair-test reference at this setting: Grove + Muon 1.6717, GPT-2 + Muon 1.8283 "
           "(micro-batches of 4, no compile)\n")
-    print("| Model | Variant | Held-out bpb | Minutes for 600 steps | Params | Delta-rule blocks |")
+    print("| Model | Variant | Held-out bpb | Minutes | Params | Delta-rule blocks |")
     print("|---|---|---|---|---|---|")
     for v, r in out.items():
         print(f"| {NAMES.get(v[0], v[0])} | {v[2:]} | {r['test_bpb']:.4f} | {r['seconds'] / 60:.1f} | {r['total_params']:,} | {r['layers']} |")

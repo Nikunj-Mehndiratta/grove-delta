@@ -215,7 +215,7 @@ def make_optimizer(net, lr: float, weight_decay: float = 0.1, betas=(0.9, 0.95))
     if hasattr(net, "ngram"):
         tables = {id(t.weight) for t in net.ngram.tables}
     keep_adam = {id(p) for name, p in net.named_parameters()
-                 if name.startswith(("emb.", "head.", "mtp_head.", "ngram.tables", "recall.",
+                 if name.startswith(("emb.", "head.", "mtp_head.", "ngram.tables", "recall.", "pos_emb.", "fb_in.",
                                   "transformer.wte", "transformer.wpe", "lm_head")) or p.dim() != 2}
     groups = {"decay": [], "other": [], "tables": [], "muon": []}
     for p in net.parameters():

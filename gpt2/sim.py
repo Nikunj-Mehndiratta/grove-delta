@@ -284,7 +284,7 @@ def make(arm):
     from gpt2.models import GPT, GPTConfig
     from gpt2.recall import GroveDeltaRecall
     from gpt2.slots import GroveDeltaSlots
-    from gpt2.ultrafast import GroveDeltaRecallUF
+    from gpt2.ultrafast import GroveDeltaRecallUF, GroveDeltaRecallUFPlus
     wpp = int(os.environ.get("SIM_WPP", "1"))                 # words per patch (gpt2/ultrafast.py); 1 = unchanged
     if wpp > 1 and not getattr(M.boundaries, "wpp", 0):
         base_bnd = M.boundaries
@@ -307,10 +307,27 @@ def make(arm):
         total = lambda n: n.dense_params()                              # noqa: E731
     limit = total(A)
     rows = NGRAM_ROWS or (1 << 16 if MATCH == "dense" else max(256, vocab * D // (4 * 64)))
-    ctor = {"B": lambda L: M.GroveDelta(d=D, layers=L, heads=heads, counters=False, ngram_rows=rows),
-            "K": lambda L: GroveDeltaRecall(d=D, layers=L, heads=heads, ngram_rows=rows),
-            "U": lambda L: GroveDeltaRecallUF(d=D, layers=L, heads=heads, ngram_rows=rows),
-            "P": lambda L: GroveDeltaSlots(d=D, layers=L, heads=heads, slot_dh=32, ngram_rows=rows)}[arm]
+    ngram_dim = int(os.environ.get("SIM_NGRAM_DIM", "64"))      # numbers per table cell (per order, before the k split)
+    plus = os.environ.get("SIM_POS") == "1" or os.environ.get("SIM_FB") == "1"
+    u_cls = GroveDeltaRecallUFPlus if plus else GroveDeltaRecallUF
+    base = {"B": lambda L, r: M.GroveDelta(d=D, layers=L, heads=heads, counters=False, ngram_rows=r),
+            "K": lambda L, r: GroveDeltaRecall(d=D, layers=L, heads=heads, ngram_rows=r),
+            "U": lambda L, r: u_cls(d=D, layers=L, heads=heads, ngram_rows=r),
+            "P": lambda L, r: GroveDeltaSlots(d=D, layers=L, heads=heads, slot_dh=32, ngram_rows=r)}[arm]
+
+    def build(L, r):
+        net = base(L, r)
+        if ngram_dim != 64:                                   # wider cells: same hashing, longer vector per row
+            net.ngram = M.HashNgram(orders=net.ngram.orders, rows=r, dim=ngram_dim, out=D)
+        return net
+
+    if os.environ.get("SIM_B_LAYERS") and (os.environ.get("SIM_FIT_ROWS") == "1" or ngram_dim != 64 or plus):
+        # a fixed number of blocks and/or wider cells: the tables get as many rows as still fit under GPT-2's total
+        L_fix = int(os.environ["SIM_B_LAYERS"])
+        t1, t2 = total(build(L_fix, 1024)), total(build(L_fix, 2048))
+        rows = 1024 + int((limit - t1) // ((t2 - t1) / 1024))
+        assert rows >= 256, f"{L_fix} blocks do not fit under {limit:,} parameters"
+    ctor = lambda L: build(L, rows)                                     # noqa: E731
     from gpt2 import improve
     ctor = improve.wrap_ctor(ctor)                      # gpt2/improve.py switches (no-op when none is set)
     L = 1

@@ -44,14 +44,18 @@ SCALES = {   # both arms of a size share one environment: Grove's size limit is 
 # so any gain that is only the optimiser shows up on both sides.
 MUON = dict(SIM_MUON_REL="5")
 ARMS = {"A": ("A", "", {}), "AM": ("A", "_muon", MUON),
-        "K": ("K", "", {}), "KM": ("K", "_muon", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3"))}
+        "K": ("K", "", {}), "KM": ("K", "_muon", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3")),
+        # ultrafast Grove (gpt2/ultrafast.py, the default Grove from 2026-12-09): convolutions instead of per-byte
+        # minGRUs, with the T4 profile's speed settings (whole batch per pass, torch.compile; same maths)
+        "UM": ("U", "_muon", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3", SIM_MICRO="16", SIM_FAST="bucket,compile"))}
 NAMES = {"A": "GPT-2", "AM": "GPT-2 + Muon", "K": "Grove (recall + 4 concat tables)",
-         "KM": "Grove + Muon + table optimiser"}
-GAPS = (("K", "A"), ("KM", "AM"), ("KM", "K"), ("AM", "A"))           # (model, reference) pairs in the summary
+         "KM": "Grove + Muon + table optimiser", "UM": "Grove ultrafast + Muon + table optimiser"}
+GAPS = (("K", "A"), ("KM", "AM"), ("KM", "K"), ("AM", "A"), ("UM", "AM"), ("UM", "KM"))           # (model, reference) pairs in the summary
 LRS = (1e-3, 2e-3, 4e-3)
 MAX_EXTEND = 2
 SWEEP_STEPS, LONG_STEPS = 600, 6000
 SEEDS = {"16m": (0, 1, 2), "32m": (0, 1)}
+DEFAULT_ARMS = "AM,UM"                         # next run: GPT-2 + Muon vs ultrafast Grove + Muon (--arms A,AM,K,KM,UM: all)
 DEFAULT_SCALES = "16m"                         # 32m with four arms does not fit one 12-hour Kaggle session
 SELECT = dict(SIM_EVAL="300", SIM_EVAL_FROM="1500")                     # learning-rate choice
 FINAL = dict(SIM_EVAL="1000", SIM_EVAL_FROM="0", SIM_EVAL_EVERY="1000", SIM_EVAL_MID="200")
@@ -91,8 +95,9 @@ class Job:
 class Plan:
     """Every run of the test, in priority order; what is ready depends on the results files already in DIR."""
 
-    def __init__(self, data: Path, scales, steps_scale=1.0, amp_check=True, overrides=None):
+    def __init__(self, data: Path, scales, steps_scale=1.0, amp_check=True, overrides=None, arms=None):
         self.data, self.scales, self.amp_check = data, scales, amp_check
+        self.arms = [x for x in (arms or list(ARMS)) if x]
         self.overrides = overrides or {}                             # (local tests: --set SIM_WIN=128 ...)
         self.k = steps_scale                                         # (local tests shrink every run)
         self.jobs = []
@@ -102,10 +107,10 @@ class Plan:
                     self.jobs += [Job(arm, scale, "amp32", steps=self.n(AMP_STEPS)),
                                   Job(arm, scale, "amp16", steps=self.n(AMP_STEPS))]
         for scale in scales:
-            for arm in ARMS:
+            for arm in self.arms:
                 self.jobs += [Job(arm, scale, "sweep", lr=lr, steps=self.n(SWEEP_STEPS)) for lr in LRS]
             for seed in SEEDS[scale]:
-                for arm in ARMS:
+                for arm in self.arms:
                     self.jobs.append(Job(arm, scale, "long", seed=seed, steps=self.n(LONG_STEPS)))
 
     def n(self, steps):
@@ -195,7 +200,7 @@ class Plan:
 
     def next(self, busy, skip):
         for scale in self.scales:                                    # (widen sweeps that finished at an edge)
-            for arm in ARMS:
+            for arm in self.arms:
                 self.sweep(arm, scale)
         for j in self.jobs:
             if j.name not in skip and self.ready(j, busy):
@@ -215,7 +220,7 @@ def cmd_run(a):
     data = Path(a.data)
     logs = data / "logs"
     logs.mkdir(parents=True, exist_ok=True)
-    plan = Plan(data, a.scales.split(","), a.steps_scale, not a.no_amp_check, overrides(a))
+    plan = Plan(data, a.scales.split(","), a.steps_scale, not a.no_amp_check, overrides(a), a.arms.split(","))
     t_start = time.time()
     stop_at = t_start + a.stop_hours * 3600
     slots = gpus() or [None]                                         # None: one CPU run at a time (local test)
@@ -287,9 +292,9 @@ def mean_sd(v):
 
 def cmd_summary(a):
     data = Path(a.data)
-    plan = Plan(data, a.scales.split(","), a.steps_scale, not a.no_amp_check, overrides(a))
+    plan = Plan(data, a.scales.split(","), a.steps_scale, not a.no_amp_check, overrides(a), a.arms.split(","))
     for scale in plan.scales:                                        # (adds any widened sweep runs to the plan)
-        for arm in ARMS:
+        for arm in plan.arms:
             for _ in range(MAX_EXTEND + 1):
                 plan.sweep(arm, scale)
     out, md = {"amp": None, "sweep": {}, "long": {}}, []
@@ -304,7 +309,7 @@ def cmd_summary(a):
     md.append("| Size | Model | " + " | ".join(lr_name(lr) for lr in all_lrs) + " | Chosen |")
     md.append("|---|---|" + "---|" * len(all_lrs) + "---|")
     for scale in plan.scales:
-        for arm in ARMS:
+        for arm in plan.arms:
             got, _ = plan.sweep(arm, scale)
             best = plan.best_lr(arm, scale)
             out["sweep"][f"{arm}_{scale}"] = {lr_name(k): v for k, v in got.items()}
@@ -318,8 +323,8 @@ def cmd_summary(a):
     gaps = []
     for scale in plan.scales:
         res = {arm: [plan.result(j) for j in plan.jobs if j.kind == "long" and j.arm == arm and j.scale == scale]
-               for arm in ARMS}
-        for arm in ARMS:
+               for arm in plan.arms}
+        for arm in plan.arms:
             rs = [r for r in res[arm] if r]
             m, sd = mean_sd([r["test_bpb"] for r in rs])
             out["long"][f"{arm}_{scale}"] = rs and {"bpb": [r["test_bpb"] for r in rs], "seeds": [r["seed"] for r in rs],
@@ -333,6 +338,8 @@ def cmd_summary(a):
                 md.append(f"| {scale} | {NAMES[arm]} | {r0['total_params']:,} | {r0['layers']} | "
                           f"{lr_name(r0['lr'])} | {len(rs)} | {per} | {m:.4f} +- {sd:.4f} |")
         for x, y in GAPS:
+            if x not in res or y not in res:
+                continue
             px = {r["seed"]: r["test_bpb"] for r in res[x] if r}
             py = {r["seed"]: r["test_bpb"] for r in res[y] if r}
             both = sorted(set(px) & set(py))
@@ -397,6 +404,7 @@ def main(argv=None):
         if c == "prep":
             s.add_argument("--raw", required=True, help="where the OpenWebText parquet files are downloaded")
         s.add_argument("--scales", default=DEFAULT_SCALES)
+        s.add_argument("--arms", default=DEFAULT_ARMS, help="comma list of ARMS keys")
         s.add_argument("--steps-scale", type=float, default=1.0, help="shrink every run (local tests)")
         s.add_argument("--no-amp-check", action="store_true", help="float32 for both, no float16 check")
         s.add_argument("--set", action="append", default=[], help="override a sim setting, e.g. SIM_WIN=128 (tests)")

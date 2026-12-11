@@ -371,6 +371,8 @@ def cmd_run(a):
         from gdelta import fast, model as M
         from gpt2.models import apply_fast
         extra = {f for f in os.environ.get("SIM_FAST", "").split(",") if f}     # e.g. bucket,compile (speed only)
+        if os.environ.get("SIM_NO_COMPILE") == "1":                   # (local CPU tests: no C++ compiler on Windows)
+            extra.discard("compile")
         apply_fast(net, {"pool"} | (extra - {"fla"}))                 # same maths, sort-free pooling
         if "fla" in extra:                                            # fla's fused delta-rule kernel (16-bit inputs)
             from gpt2.models import enable_fla

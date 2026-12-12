@@ -66,6 +66,7 @@ EVAL_EVERY = int(os.environ.get("SIM_EVAL_EVERY", "0"))      # held-out score ev
 EVAL_MID = int(os.environ.get("SIM_EVAL_MID", "200"))        # windows per mid-run score
 EVAL_FROM = int(os.environ.get("SIM_EVAL_FROM", "0"))        # first held-out window scored (the fair test picks
                                                              # learning rates on windows apart from the final score's)
+BYTE_BUCKET = int(os.environ.get("SIM_BYTE_BUCKET", "0"))   # pad byte windows to a multiple of this (speed only)
 LN2 = math.log(2.0)
 DEV = torch.device("cuda" if torch.cuda.is_available() and os.environ.get("SIM_DEVICE", "") != "cpu" else "cpu")
 AMP = os.environ.get("SIM_AMP", "") == "fp16" and DEV.type == "cuda"   # float16 autocast + loss scaling (GPU only)
@@ -263,6 +264,8 @@ class Data:
             b0, t0, b1 = self.start[s], self.start[s + 1], self.start[e]
             rows.append((self.txt[b0:b1], t0 - b0))
         L = max(len(r) for r, _ in rows)
+        if BYTE_BUCKET:                                    # few distinct lengths for compiled code; the padding sits
+            L = -(-L // BYTE_BUCKET) * BYTE_BUCKET         # after every target and is masked out of the loss
         x = np.zeros((len(rows), L), dtype=np.int64)
         m = np.zeros((len(rows), L - 1), dtype=bool)
         for j, (r, off) in enumerate(rows):
@@ -324,7 +327,9 @@ def make(arm):
     if os.environ.get("SIM_B_LAYERS") and (os.environ.get("SIM_FIT_ROWS") == "1" or ngram_dim != 64 or plus):
         # a fixed number of blocks and/or wider cells: the tables get as many rows as still fit under GPT-2's total
         L_fix = int(os.environ["SIM_B_LAYERS"])
-        t1, t2 = total(build(L_fix, 1024)), total(build(L_fix, 2048))
+        from gpt2 import improve as _imp                      # count improve.py's extra weights (e.g. DeltaProduct) too
+        fit = lambda r: total(_imp.wrap_ctor(lambda L: build(L, r))(L_fix))          # noqa: E731
+        t1, t2 = fit(1024), fit(2048)
         rows = 1024 + int((limit - t1) // ((t2 - t1) / 1024))
         assert rows >= 256, f"{L_fix} blocks do not fit under {limit:,} parameters"
     ctor = lambda L: build(L, rows)                                     # noqa: E731
@@ -376,20 +381,14 @@ def evaluate(net, arm, data, n_windows, count=False):
     return (tot / n, n) if count else tot / n
 
 
-def cmd_run(a):
-    arm, seed, name = a.arm, a.seed, a.arm + a.tag
-    torch.set_num_threads(a.threads)
-    train, test = Data("train"), Data("test")
-    torch.manual_seed(seed)
-    torch.backends.cuda.matmul.allow_tf32 = False           # fp32 everywhere, as on the CPU
-    torch.backends.cudnn.allow_tf32 = False
-    net = make(arm).to(DEV)
+def prepare(net, arm):
+    """Speed settings for a Grove arm (SIM_FAST, SIM_COMPILE_MODE): the same maths, fewer and faster kernels."""
     if arm != "A":
         from gdelta import fast, model as M
         from gpt2.models import apply_fast
         extra = {f for f in os.environ.get("SIM_FAST", "").split(",") if f}     # e.g. bucket,compile (speed only)
         if os.environ.get("SIM_NO_COMPILE") == "1":                   # (local CPU tests: no C++ compiler on Windows)
-            extra.discard("compile")
+            extra -= {"compile", "compile_all"}
         apply_fast(net, {"pool"} | (extra - {"fla"}))                 # same maths, sort-free pooling
         if "fla" in extra:                                            # fla's fused delta-rule kernel (16-bit inputs)
             from gpt2.models import enable_fla
@@ -398,6 +397,17 @@ def cmd_run(a):
             # the delta rule as chunked matrix products (fast.gdr_chunk, exact to ~1e-7) instead of a Python loop over
             # every patch, which is what model.py falls back to off the GPU
             M.gated_delta_rule = lambda q, k, v, g, beta, chunk=64: fast.gdr_chunk(q, k, v, g, beta)[0]
+    return net
+
+
+def cmd_run(a):
+    arm, seed, name = a.arm, a.seed, a.arm + a.tag
+    torch.set_num_threads(a.threads)
+    train, test = Data("train"), Data("test")
+    torch.manual_seed(seed)
+    torch.backends.cuda.matmul.allow_tf32 = False           # fp32 everywhere, as on the CPU
+    torch.backends.cudnn.allow_tf32 = False
+    net = prepare(make(arm).to(DEV), arm)
     from gpt2 import improve
     if arm == "A" and not improve.uses_muon():        # GPT-2's own AdamW (Muon arms use make_optimizer)
         decay = [p for p in net.parameters() if p.dim() >= 2]

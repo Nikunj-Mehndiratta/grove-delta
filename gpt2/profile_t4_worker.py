@@ -11,33 +11,12 @@ import time
 ARM, VAR = os.environ["PROFILE_ARM"], os.environ["PROFILE_VAR"]
 STEPS = int(os.environ.get("PROFILE_STEPS", "10"))
 
-from gpt2.fair import COMMON, SCALES  # noqa: E402  (plain dicts; importing fair runs nothing)
+from gpt2.profile_t4 import sim_env  # noqa: E402  (no model code imported yet)
 
-env = dict(COMMON, **SCALES["16m"], SIM_AMP="fp16", SIM_LR="4e-3", SIM_MUON_REL="5", SIM_TABLE_WD="0",
-           SIM_TABLE_LR="3", SIM_CKPT_EVERY="0")
-TOK = VAR.split("_")                     # e.g. "m16c_wpp2": whole batch + compile, two words per patch
-if TOK[0] == "micro16" or TOK[0].startswith("m16"):
-    env["SIM_MICRO"] = "16"
-for t in TOK[1:]:
-    if t.startswith("wpp"):
-        env["SIM_WPP"] = t[3:]
+env = sim_env(VAR)                       # the same settings the quality runs use (e.g. m16c_xm_b512_ca)
+TOK = VAR.split("_")
 env.update(json.loads(os.environ.get("PROFILE_SET", "{}")))
 os.environ.update(env)
-
-USE_FLA = VAR == "hgrn" or "fla" in TOK[0]
-if USE_FLA:                                   # flash-linear-attention: the kernels live in the fla-core package
-    def _have():
-        try:
-            import fla.ops.gated_delta_rule  # noqa: F401
-            import fla.ops.hgrn  # noqa: F401
-            return True
-        except Exception:  # noqa: BLE001
-            return False
-    if not _have():
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "fla-core", "flash-linear-attention"])
-    if not _have():
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "fla-core"])
-    print("fla available:", _have(), flush=True)
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
@@ -51,22 +30,10 @@ sync = torch.cuda.synchronize if CUDA else (lambda: None)
 
 torch.manual_seed(0)                                                 # the same weights in every variant
 net = sim.make(ARM).to(DEV)
+net = sim.prepare(net, ARM)                                          # SIM_FAST / SIM_COMPILE_MODE, as sim.py runs
 if ARM != "A":
     from gdelta import fast, model as M
-    from gpt2.models import apply_fast
     import gpt2.recall as R
-    COMPILE = TOK[0] == "compile" or TOK[0].endswith("c")
-    flags = {"pool"} | ({"bucket", "compile"} if COMPILE else set()) | ({"hgrn"} if USE_FLA else set())
-    apply_fast(net, flags)
-    if "fla" in TOK[0]:                                                  # fla's fused delta-rule kernel (float16 on a T4)
-        from gpt2.models import enable_fla
-        enable_fla()                                                  # model.gated_delta_rule dispatches to it
-    else:
-        M.gated_delta_rule = lambda q, k, v, g, beta, chunk=64: fast.gdr_chunk(q, k, v, g, beta)[0]   # as sim.py
-    if VAR == "no_recall":
-        def _none(x, orders=R.ORDERS):
-            return torch.full((*x.shape, len(orders)), R.NONE, dtype=torch.long, device=x.device)
-        R.match_predictions = _none
 opt = improve.make_optimizer(net, sim.LR)
 scaler = torch.amp.GradScaler("cuda") if sim.AMP else None
 train = sim.Data("train")

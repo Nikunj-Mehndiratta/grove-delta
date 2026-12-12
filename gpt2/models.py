@@ -325,15 +325,20 @@ def apply_fast(net, flags=None):
     fast.enable(hgrn="hgrn" in flags, pool=bool({"pool", "bucket"} & flags))
     if "mm" in flags:
         M.FLA["fn"] = fast.mm_fn
-    if "compile" in flags:
+    mode = os.environ.get("SIM_COMPILE_MODE") or None      # e.g. reduce-overhead (CUDA graphs)
+    if "compile_all" in flags:                             # the whole forward as one compiled function (graph breaks at
+        import torch._dynamo                               # the patch count); fuses the byte-level elementwise work
+        torch._dynamo.config.cache_size_limit = 64
+        net.forward = torch.compile(net.forward, mode=mode)
+    elif "compile" in flags:
         import torch._dynamo
         torch._dynamo.config.cache_size_limit = 64
         for name in ("emb", "ngram", "enc_out", "ctx", "head"):
             mod = getattr(net, name, None)
             if mod is not None:
-                mod.forward = torch.compile(mod.forward)
+                mod.forward = torch.compile(mod.forward, mode=mode)
         for blk in net.blocks:
-            blk.forward = torch.compile(blk.forward)
+            blk.forward = torch.compile(blk.forward, mode=mode)
     return net
 
 

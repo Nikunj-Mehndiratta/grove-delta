@@ -97,8 +97,22 @@ def sim_env(var: str) -> dict:
     if "fla" in tok[0]:
         fast += ["fla", "hgrn"]
     e["SIM_FAST"] = ",".join(fast)
-    for t in tok[1:]:                        # _wppN, _LN (N blocks, tables fitted), _w128, _pos, _fb, _sN (N steps)
-        if t.startswith("wpp"):
+    for t in tok[1:]:   # _wppN, _LN (N blocks, tables fitted), _w128, _pos, _fb, _sN (N steps), _xm (= _L4_w128_pos_fb),
+        #                   _bN (byte windows padded to N), _ca (compile the whole forward), _ro (CUDA graphs),
+        #                   _h1 (one delta-rule head: a dh=256 state), _dp2 (DeltaProduct, 2 writes per patch)
+        if t == "xm":
+            e.update(SIM_B_LAYERS="4", SIM_FIT_ROWS="1", SIM_NGRAM_DIM="128", SIM_POS="1", SIM_FB="1")
+        elif t == "ca":
+            e["SIM_FAST"] = e["SIM_FAST"].replace("compile", "compile_all") if "compile" in e["SIM_FAST"] else "bucket,compile_all"
+        elif t == "ro":
+            e["SIM_COMPILE_MODE"] = "reduce-overhead"
+        elif t == "h1":
+            e["SIM_B_HEADS"] = "1"
+        elif t == "dp2":
+            e["SIM_DPROD"] = "2"
+        elif t.startswith("b") and t[1:].isdigit():
+            e["SIM_BYTE_BUCKET"] = t[1:]
+        elif t.startswith("wpp"):
             e["SIM_WPP"] = t[3:]
         elif t.startswith("L"):
             e.update(SIM_B_LAYERS=t[1:], SIM_FIT_ROWS="1")
@@ -133,7 +147,7 @@ def quality(a) -> dict:
             env = dict(os.environ, PYTHONPATH=str(REPO), SIM_DIR=str(data), CUDA_VISIBLE_DEVICES=str(gpu), **se)
             log = open(data / f"quality_{arm}_{var}.log", "w")
             running[gpu] = (subprocess.Popen([sys.executable, "-m", "gpt2.sim", "run", "--arm", arm, "--tag",
-                                              f"_q_{var}"], cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT),
+                                              f"_q_{var}", "--threads", "2"], cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT),
                             v, log)
             print(f"{(time.time() - t0) / 60:5.1f} min  start quality run {v} on GPU {gpu}", flush=True)
         time.sleep(5)

@@ -114,3 +114,35 @@ Each run is 3,000 steps with the same settings as the fair test (16M total param
 - **Caveats:**
   - **One seed, 3,000 steps.** Grove has led GPT-2 early before and then lost late, so the 6,000-step, 3-seed fair test is the real check.
   - **Per-step cost:** with 4 blocks + feedback, Grove takes about 25–30% more time per step than the 2-block version. At equal *time*, its lead would be somewhat smaller than at equal steps.
+
+# Fair test v4: ultrafast+ Grove beats GPT-2 + Muon (Kaggle Version 7, grove-delta 4d670bf, 2026-12-12)
+
+The same rules as every fair test: 16M total parameters (tables counted), OpenWebText, tuned learning rate, float16, 6,000 steps × 3 seeds, held-out windows 0–999. It ran 18 runs in 2.65 h.
+
+| Model | Params | lr | Held-out bpb per seed | Mean ± sd | Minutes per run |
+|---|---|---|---|---|---|
+| GPT-2 + Muon | 16,288,000 | 4e-3 | 1.4369, 1.4391, 1.4349 | 1.4369 ± 0.0021 | ~29.5 |
+| **Grove ultrafast+** (4 blocks, wide cells, position, feedback) + Muon | 16,287,526 | 4e-3 | 1.4145, 1.4153, 1.4155 | **1.4151 ± 0.0005** | 37.5–43.6 |
+
+**Grove ultrafast+ − GPT-2 + Muon = −0.0219 bpb** (paired by seed, sd 0.0022): **Grove is better, on every seed.** This is the first Grove win under the full fair rules.
+
+**Held-out curve** (200 windows, seed 0):
+
+| Step | GPT-2 + Muon | Grove ultrafast+ | Gap |
+|---|---|---|---|
+| 1000 | 1.7264 | 1.6095 | −0.117 |
+| 2000 | 1.5738 | 1.5235 | −0.050 |
+| 3000 | 1.5148 | 1.4776 | −0.037 |
+| 4000 | 1.4695 | 1.4418 | −0.028 |
+| 5000 | 1.4373 | 1.4186 | −0.019 |
+
+**Learning-rate sweep** (600 steps): GPT-2 + Muon 1.9308 / 1.8571 / 1.8305 / 1.8359; Grove ultrafast+ 1.7395 / 1.6691 / 1.6419 / 1.6458 at lr 1e-3 / 2e-3 / 4e-3 / 8e-3. Both picked 4e-3, an interior point.
+
+## Reading
+
+- **Grove leads at every checkpoint and finishes 0.022 bpb ahead,** about 10× the seed-to-seed spread. Grove's own spread is tiny (sd 0.0005).
+- **The lead still narrows during training** (−0.117 at 1k, −0.019 at 5k), but far more slowly than before. Earlier versions were overtaken at about step 3,500.
+- **What this does not yet show:**
+  - **Equal wall-clock:** Grove takes about 1.3–1.5× longer per run.
+  - **A win over a modern Llama-style transformer.**
+  - **A win at larger scale.** These are the next tests.

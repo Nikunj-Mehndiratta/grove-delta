@@ -300,6 +300,8 @@ def make(arm):
     heads = B_HEADS or max(1, D // 64)
     a_layers = int(os.environ.get("SIM_A_LAYERS", "4"))
     vocab = json.load(open(OUT / "bpe.json"))["vocab"] if (OUT / "bpe.json").exists() else VOCAB
+    if os.environ.get("SIM_SIZE_VOCAB"):          # CPU screens at the 16M fair shapes on a small-vocabulary corpus:
+        vocab = int(os.environ["SIM_SIZE_VOCAB"])  # GPT-2's size (and so Grove's budget) as with a 50,257 vocabulary
     a_vocab = (vocab + 63) // 64 * 64                                   # padded to a multiple of 64, as nanoGPT
     A = GPT(GPTConfig(block_size=WIN, vocab_size=a_vocab, n_layer=a_layers,
                       n_head=int(os.environ.get("SIM_A_HEADS", "0")) or max(1, A_D // 32), n_embd=A_D))
@@ -322,13 +324,22 @@ def make(arm):
         net = base(L, r)
         if ngram_dim != 64:                                   # wider cells: same hashing, longer vector per row
             net.ngram = M.HashNgram(orders=net.ngram.orders, rows=r, dim=ngram_dim, out=D)
+        par = int(os.environ.get("SIM_PAR", "0"))           # gpt2/par.py: a stage of `par` side-by-side blocks on top
+        if par:
+            from gpt2.par import ParallelStage
+            net.blocks.append(ParallelStage(D, net.blocks[0].h, par))
         return net
 
-    if os.environ.get("SIM_B_LAYERS") and (os.environ.get("SIM_FIT_ROWS") == "1" or ngram_dim != 64 or plus):
+    if os.environ.get("SIM_B_LAYERS") and (os.environ.get("SIM_FIT_ROWS") == "1" or ngram_dim != 64 or plus
+                                           or os.environ.get("SIM_PAR")):
         # a fixed number of blocks and/or wider cells: the tables get as many rows as still fit under GPT-2's total
         L_fix = int(os.environ["SIM_B_LAYERS"])
         from gpt2 import improve as _imp                      # count improve.py's extra weights (e.g. DeltaProduct) too
-        fit = lambda r: total(_imp.wrap_ctor(lambda L: build(L, r))(L_fix))          # noqa: E731
+        geo_extra = 0
+        if os.environ.get("SIM_GEO") == "1":                  # gpt2/geo.py's 3D maps come out of the same budget
+            from gpt2 import geo as _geo
+            geo_extra = _geo.extra_params(D)
+        fit = lambda r: total(_imp.wrap_ctor(lambda L: build(L, r))(L_fix)) + geo_extra   # noqa: E731
         t1, t2 = fit(1024), fit(2048)
         rows = 1024 + int((limit - t1) // ((t2 - t1) / 1024))
         assert rows >= 256, f"{L_fix} blocks do not fit under {limit:,} parameters"
@@ -345,6 +356,11 @@ def make(arm):
         from gpt2.multihash import use_multihash
         use_multihash(net, NGRAM_K, NGRAM_MODE)
         assert total(net) == total(ctor(L)), "multi-hash tables must hold the same number of entries"
+    if os.environ.get("SIM_GEO") == "1":
+        assert os.environ.get("SIM_FIT_ROWS") == "1", "SIM_GEO needs SIM_FIT_ROWS=1 (its maps come out of the tables)"
+        from gpt2.geo import use_geo
+        use_geo(net)
+        assert total(net) <= limit, f"geo: {total(net):,} > {limit:,}"
     return net
 
 

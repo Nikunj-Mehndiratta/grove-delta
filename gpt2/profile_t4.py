@@ -99,7 +99,8 @@ def sim_env(var: str) -> dict:
     e["SIM_FAST"] = ",".join(fast)
     for t in tok[1:]:   # _wppN, _LN (N blocks, tables fitted), _w128, _pos, _fb, _sN (N steps), _xm (= _L4_w128_pos_fb),
         #                   _bN (byte windows padded to N), _ca (compile the whole forward), _ro (CUDA graphs),
-        #                   _h1 (one delta-rule head: a dh=256 state), _dp2 (DeltaProduct, 2 writes per patch)
+        #                   _h1 (one delta-rule head: a dh=256 state), _dp2 (DeltaProduct, 2 writes per patch),
+        #                   _geo (3D maps beside the tables), _parN (N parallel blocks on top)
         if t == "xm":
             e.update(SIM_B_LAYERS="4", SIM_FIT_ROWS="1", SIM_NGRAM_DIM="128", SIM_POS="1", SIM_FB="1")
         elif t == "ca":
@@ -110,6 +111,10 @@ def sim_env(var: str) -> dict:
             e["SIM_B_HEADS"] = "1"
         elif t == "dp2":
             e["SIM_DPROD"] = "2"
+        elif t == "geo":                                       # gpt2/geo.py: 3D maps read when hash rows are crowded
+            e["SIM_GEO"] = "1"
+        elif t.startswith("par") and t[3:].isdigit():          # gpt2/par.py: a stage of N side-by-side blocks on top
+            e["SIM_PAR"] = t[3:]
         elif t.startswith("b") and t[1:].isdigit():
             e["SIM_BYTE_BUCKET"] = t[1:]
         elif t.startswith("wpp"):

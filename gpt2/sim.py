@@ -358,7 +358,8 @@ def bits(net, arm, data, ks):
         return F.cross_entropy(lg.reshape(-1, lg.shape[-1]).float(), t[:, 1:].reshape(-1), reduction="sum") / LN2
     x, m = (z.to(DEV) for z in data.bytes_(ks))
     with amp:
-        lg = net(x[:, :-1])
+        lg = net(x[:, :-1].contiguous())   # a contiguous input: a strided view made compiled code bake in the
+        #                                    window length as a stride (wrong-stride crash / recompiles); same values
     from gpt2 import improve
     improve._AUX["loss"] = improve.aux_bits(net, x, m)  # extra training loss (multi-byte prediction), else None
     lg = lg.reshape(-1, 256).float()

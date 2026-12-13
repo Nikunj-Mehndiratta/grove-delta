@@ -339,6 +339,13 @@ def apply_fast(net, flags=None):
                 mod.forward = torch.compile(mod.forward, mode=mode)
         for blk in net.blocks:
             blk.forward = torch.compile(blk.forward, mode=mode)
+    if mode == "reduce-overhead" and ({"compile", "compile_all"} & flags):
+        inner = net.forward                                # CUDA graphs reuse their output buffers: start a new step
+
+        def forward(*a, **k):                              # per forward, so the previous call's outputs are not
+            torch.compiler.cudagraph_mark_step_begin()     # read after being overwritten (its backward runs first)
+            return inner(*a, **k)
+        net.forward = forward
     return net
 
 

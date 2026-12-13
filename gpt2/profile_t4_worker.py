@@ -10,6 +10,9 @@ import time
 
 ARM, VAR = os.environ["PROFILE_ARM"], os.environ["PROFILE_VAR"]
 STEPS = int(os.environ.get("PROFILE_STEPS", "10"))
+TOKS = os.environ["PROFILE_VAR"].split("_")
+# byte bucketing compiles one graph per window-length bucket: warm up long enough that those compiles are not timed
+WARM = int(os.environ.get("PROFILE_WARM", "40" if any(t[:1] == "b" and t[1:].isdigit() for t in TOKS) else "3"))
 
 from gpt2.profile_t4 import sim_env  # noqa: E402  (no model code imported yet)
 
@@ -85,18 +88,20 @@ def first_batch_bpb():
         return sum(sim.bits(net, ARM, train, ks0[j:j + 4]).item() for j in range(0, B, 4)) / train.target_bytes(ks0)
 
 
-for i in range(3):                                                  # warm-up (and compilation)
+for i in range(WARM):                                               # warm-up (and compilation)
     step(i)
 if CUDA:
     torch.cuda.reset_peak_memory_stats()
 times = {"fwd": 0.0, "bwd": 0.0, "opt": 0.0}
 sync(); t0 = time.perf_counter()
-for i in range(3, 3 + STEPS):
+from torch._dynamo.utils import counters  # noqa: E402
+graphs0 = sum(counters["stats"].values())
+for i in range(WARM, WARM + STEPS):
     step(i, times)
 sync()
 s_step = (time.perf_counter() - t0) / STEPS
-loss_after = first_batch_bpb()                                       # after 3 + STEPS training steps
-print(f"first-batch bpb after {3 + STEPS} steps: {loss_after:.6f}", flush=True)
+loss_after = first_batch_bpb()                                       # after WARM + STEPS training steps
+print(f"first-batch bpb after {WARM + STEPS} steps: {loss_after:.6f}; compile events while timed: {sum(counters['stats'].values()) - graphs0}", flush=True)
 res = {"loss0": loss0, "loss_after": loss_after, "s_step": s_step, "s_fwd": times["fwd"] / STEPS, "s_bwd": times["bwd"] / STEPS, "s_opt": times["opt"] / STEPS,
        "mem_gb": torch.cuda.max_memory_allocated() / 1e9 if CUDA else 0.0,
        "params": sum(p.numel() for p in net.parameters()), "micro": MICRO}
@@ -127,7 +132,7 @@ if VAR == "base":
         wrap(fast, "_pool", "part:patch_pool")
     acts = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if CUDA else [])
     with profile(activities=acts) as prof:
-        for i in range(3 + STEPS, 5 + STEPS):
+        for i in range(WARM + STEPS, WARM + STEPS + 2):
             step(i)
     ka = prof.key_averages()
     dev_t = lambda e: getattr(e, "device_time_total", None) or getattr(e, "cuda_time_total", 0) or 0  # noqa: E731

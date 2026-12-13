@@ -51,16 +51,25 @@ ARMS = {"A": ("A", "", {}), "AM": ("A", "_muon", MUON),
         # Ultrafast+ (2026-12-12 screen winner): 4 delta-rule blocks with the tables refitted to 16M, 128-wide table cells,
         # position within the patch, and feedback of the model's own previous prediction (gpt2/ultrafast.py)
         "XM": ("U", "_plus", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3", SIM_MICRO="16", SIM_FAST="bucket,compile",
-                                  SIM_B_LAYERS="4", SIM_FIT_ROWS="1", SIM_NGRAM_DIM="128", SIM_POS="1", SIM_FB="1"))}
+                                  SIM_B_LAYERS="4", SIM_FIT_ROWS="1", SIM_NGRAM_DIM="128", SIM_POS="1", SIM_FB="1")),
+        # Equal-time test (2026-12-13). XF = XM with byte windows padded to 512 and the whole forward compiled (T4: 0.294
+        # s/step vs GPT-2's 0.271; same model). AT = AM given the extra steps that time buys: 6,000 x 0.294 / 0.271.
+        "XF": ("U", "_plusf", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3", SIM_MICRO="16", SIM_FAST="bucket,compile_all",
+                                   SIM_BYTE_BUCKET="512", SIM_B_LAYERS="4", SIM_FIT_ROWS="1", SIM_NGRAM_DIM="128",
+                                   SIM_POS="1", SIM_FB="1")),
+        "AT": ("A", "_muon_t", MUON)}
+LONG_STEPS_ARM = {"AT": 6510}                  # long-run steps where they differ from LONG_STEPS
 NAMES = {"A": "GPT-2", "AM": "GPT-2 + Muon", "K": "Grove (recall + 4 concat tables)",
          "KM": "Grove + Muon + table optimiser", "UM": "Grove ultrafast + Muon + table optimiser",
-         "XM": "Grove ultrafast+ (4 blocks, wide cells, position, feedback) + Muon"}
-GAPS = (("K", "A"), ("KM", "AM"), ("KM", "K"), ("AM", "A"), ("UM", "AM"), ("UM", "KM"), ("XM", "AM"), ("XM", "UM"))           # (model, reference) pairs in the summary
+         "XM": "Grove ultrafast+ (4 blocks, wide cells, position, feedback) + Muon",
+         "XF": "Grove ultrafast+ + Muon, fast compile (6,000 steps)",
+         "AT": "GPT-2 + Muon, equal time (6,510 steps)"}
+GAPS = (("K", "A"), ("KM", "AM"), ("KM", "K"), ("AM", "A"), ("UM", "AM"), ("UM", "KM"), ("XM", "AM"), ("XM", "UM"), ("XF", "AT"), ("XF", "AM"), ("AT", "AM"))           # (model, reference) pairs in the summary
 LRS = (1e-3, 2e-3, 4e-3)
 MAX_EXTEND = 2
 SWEEP_STEPS, LONG_STEPS = 600, 6000
 SEEDS = {"16m": (0, 1, 2), "32m": (0, 1)}
-DEFAULT_ARMS = "AM,XM"                         # next run: GPT-2 + Muon vs ultrafast+ Grove + Muon (--arms A,AM,K,KM,UM,XM: all)
+DEFAULT_ARMS = "AT,XF"                         # equal-time test (--arms A,AM,K,KM,UM,XM,XF,AT: all)
 DEFAULT_SCALES = "16m"                         # 32m with four arms does not fit one 12-hour Kaggle session
 SELECT = dict(SIM_EVAL="300", SIM_EVAL_FROM="1500")                     # learning-rate choice
 FINAL = dict(SIM_EVAL="1000", SIM_EVAL_FROM="0", SIM_EVAL_EVERY="1000", SIM_EVAL_MID="200")
@@ -116,7 +125,7 @@ class Plan:
                 self.jobs += [Job(arm, scale, "sweep", lr=lr, steps=self.n(SWEEP_STEPS)) for lr in LRS]
             for seed in SEEDS[scale]:
                 for arm in self.arms:
-                    self.jobs.append(Job(arm, scale, "long", seed=seed, steps=self.n(LONG_STEPS)))
+                    self.jobs.append(Job(arm, scale, "long", seed=seed, steps=self.n(LONG_STEPS_ARM.get(arm, LONG_STEPS))))
 
     def n(self, steps):
         return max(2, int(round(steps * self.k)))
@@ -322,9 +331,9 @@ def cmd_summary(a):
             edge = best is not None and best in (min(got), max(got))
             md.append(f"| {scale} | {NAMES[arm]} | " + " | ".join(cells) + f" | {lr_name(best) if best else '-'}"
                       + (" (edge of the widened grid)" if edge else "") + " |")
-    md.append("\n## Long runs (6,000 steps, ~98M tokens, held-out windows 0-999)\n")
-    md.append("| Size | Model | Total params | Layers | lr | Seeds | Held-out bpb per seed | Mean +- sd |")
-    md.append("|---|---|---|---|---|---|---|---|")
+    md.append("\n## Long runs (6,000 steps, ~98M tokens, unless the model name says otherwise; held-out windows 0-999)\n")
+    md.append("| Size | Model | Total params | Layers | lr | Seeds | Held-out bpb per seed | Mean +- sd | Minutes per run |")
+    md.append("|---|---|---|---|---|---|---|---|---|")
     gaps = []
     for scale in plan.scales:
         res = {arm: [plan.result(j) for j in plan.jobs if j.kind == "long" and j.arm == arm and j.scale == scale]
@@ -340,8 +349,9 @@ def cmd_summary(a):
             if rs:
                 per = ", ".join("%.4f" % r["test_bpb"] for r in rs)
                 r0 = rs[0]
+                mins = sum(r["seconds"] for r in rs) / len(rs) / 60
                 md.append(f"| {scale} | {NAMES[arm]} | {r0['total_params']:,} | {r0['layers']} | "
-                          f"{lr_name(r0['lr'])} | {len(rs)} | {per} | {m:.4f} +- {sd:.4f} |")
+                          f"{lr_name(r0['lr'])} | {len(rs)} | {per} | {m:.4f} +- {sd:.4f} | {mins:.1f} |")
         for x, y in GAPS:
             if x not in res or y not in res:
                 continue

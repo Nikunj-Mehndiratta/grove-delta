@@ -52,9 +52,9 @@ ARMS = {"A": ("A", "", {}), "AM": ("A", "_muon", MUON),
         # position within the patch, and feedback of the model's own previous prediction (gpt2/ultrafast.py)
         "XM": ("U", "_plus", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3", SIM_MICRO="16", SIM_FAST="bucket,compile",
                                   SIM_B_LAYERS="4", SIM_FIT_ROWS="1", SIM_NGRAM_DIM="128", SIM_POS="1", SIM_FB="1")),
-        # Equal-time test (2026-12-13). XF = XM with byte windows padded to 512 and the whole forward compiled (T4: 0.294
+        # Equal-time test (2026-12-13; rerun 2026-12-14 as _plusf2: v1 scored nan, so its sweep fell back to 1e-3). XF = XM with byte windows padded to 512 and the whole forward compiled (T4: 0.294
         # s/step vs GPT-2's 0.271; same model). AT = AM given the extra steps that time buys: 6,000 x 0.294 / 0.271.
-        "XF": ("U", "_plusf", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3", SIM_MICRO="16", SIM_FAST="bucket,compile_all",
+        "XF": ("U", "_plusf2", dict(MUON, SIM_TABLE_WD="0", SIM_TABLE_LR="3", SIM_MICRO="16", SIM_FAST="bucket,compile_all",
                                    SIM_BYTE_BUCKET="512", SIM_B_LAYERS="4", SIM_FIT_ROWS="1", SIM_NGRAM_DIM="128",
                                    SIM_POS="1", SIM_FB="1")),
         "AT": ("A", "_muon_t", MUON)}
@@ -132,7 +132,10 @@ class Plan:
 
     def result(self, job):
         p = self.data / f"{job.name}.json"
-        return json.loads(p.read_text()) if p.exists() else None
+        r = json.loads(p.read_text()) if p.exists() else None
+        if r is not None and not math.isfinite(r.get("test_bpb", float("nan"))):
+            return None                                              # a nan score is a failed run, never a result
+        return r
 
     def sweep(self, arm, scale):
         """{lr: selection bpb} of the finished sweep runs, and whether the sweep is complete (no widening left)."""

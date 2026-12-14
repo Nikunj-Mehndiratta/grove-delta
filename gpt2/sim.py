@@ -380,15 +380,18 @@ def bits(net, arm, data, ks):
         lg = net(xin)
     from gpt2 import improve
     improve._AUX["loss"] = improve.aux_bits(net, x, m)  # extra training loss (multi-byte prediction), else None
-    lg = lg.reshape(-1, 256).float()
-    ce = F.cross_entropy(lg, x[:, 1:].reshape(-1), reduction="none")
-    return (ce * m.reshape(-1)).sum() / LN2
+    keep = m.reshape(-1)                                # only target bytes: padding (byte bucketing) can hold
+    lg = lg.reshape(-1, 256)[keep].float()              # non-finite logits, and inf * 0 = nan would poison the sum
+    return F.cross_entropy(lg, x[:, 1:].reshape(-1)[keep], reduction="sum") / LN2
 
 
 def evaluate(net, arm, data, n_windows, count=False):
     """Held-out bits per byte over n_windows windows of data from window EVAL_FROM (the same windows for every arm)."""
     net.eval()
     tot, n = 0.0, 0
+    compiled = None
+    if getattr(net, "_eager_forward", None) is not None:   # whole-forward compile: score with the eager forward
+        compiled, net.forward = net.forward, net._eager_forward
     with torch.no_grad():
         assert EVAL_FROM < data.n, f"SIM_EVAL_FROM={EVAL_FROM} but the held-out text has {data.n} windows"
         ks_all = list(range(EVAL_FROM, min(EVAL_FROM + n_windows, data.n)))
@@ -396,7 +399,10 @@ def evaluate(net, arm, data, n_windows, count=False):
             ks = ks_all[i:i + 16]
             tot += bits(net, arm, data, ks).item()
             n += data.target_bytes(ks)
+    if compiled is not None:
+        net.forward = compiled
     net.train()
+    assert math.isfinite(tot), f"held-out bits are not finite ({tot}); refusing to report a score"   # fail loudly
     return (tot / n, n) if count else tot / n
 
 

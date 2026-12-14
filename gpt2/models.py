@@ -329,7 +329,8 @@ def apply_fast(net, flags=None):
     if "compile_all" in flags:                             # the whole forward as one compiled function (graph breaks at
         import torch._dynamo                               # the patch count); fuses the byte-level elementwise work
         torch._dynamo.config.cache_size_limit = 64
-        net.forward = torch.compile(net.forward, mode=mode)
+        net._eager_forward = net.forward                   # held-out scoring runs uncompiled (sim.evaluate): the
+        net.forward = torch.compile(net.forward, mode=mode)  # compiled no-grad graph gave nan bpb on a T4 (fair v5)
     elif "compile" in flags:
         import torch._dynamo
         torch._dynamo.config.cache_size_limit = 64

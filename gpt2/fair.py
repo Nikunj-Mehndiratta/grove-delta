@@ -69,7 +69,8 @@ LRS = (1e-3, 2e-3, 4e-3)
 MAX_EXTEND = 2
 SWEEP_STEPS, LONG_STEPS = 600, 6000
 SEEDS = {"16m": (0, 1, 2), "32m": (0, 1)}
-DEFAULT_ARMS = "AT,XF"                         # equal-time test (--arms A,AM,K,KM,UM,XM,XF,AT: all)
+DEFAULT_ARMS = "XF"                            # equal-time rerun of Grove only: GPT-2 (AT) finished on 2026-12-14
+#                                                (1.4304 / 1.4367 / 1.4298, seeds 0-2, commit 1c56cc5); --arms AT,XF runs both
 DEFAULT_SCALES = "16m"                         # 32m with four arms does not fit one 12-hour Kaggle session
 SELECT = dict(SIM_EVAL="300", SIM_EVAL_FROM="1500")                     # learning-rate choice
 FINAL = dict(SIM_EVAL="1000", SIM_EVAL_FROM="0", SIM_EVAL_EVERY="1000", SIM_EVAL_MID="200")

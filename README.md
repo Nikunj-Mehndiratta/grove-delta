@@ -15,7 +15,11 @@ This repository tests it against GPT-2 under a strictly fair protocol:
 
 Everything here ran on free Kaggle T4 GPUs.
 
-## Results so far
+## Latest: new Grove ahead of GPT-2 at 16M (16 December 2026)
+
+At 16M total parameters, a new version of Grove scores **1.3803** bits per byte against **1.4370** for GPT-2 trained with Muon (3 seeds each, same data and steps; lower is better). It is slower to train than GPT-2, and the 32M test is still running. Its code is not published yet. Results, a short explanation and limits: [RESULTS_2026-12-16.md](RESULTS_2026-12-16.md).
+
+## Earlier results
 
 **Size ladder, 0.5B OpenWebText tokens per arm** (`gpt2/results_ladder_session2.md`):
 
@@ -64,4 +68,4 @@ Tests (CPU): `python -m gpt2.smoke`, `python -m gpt2.test_recall`, `python -m gp
 
 ## Status
 
-This is research in progress. The headline result so far is negative: Grove-Delta loses to GPT-2 at matched size and data. The experiments above are designed to find out why. Arms K and P have not yet been trained at GPU scale.
+This is research in progress. The first versions of Grove-Delta lost to GPT-2 at matched size and data ("Earlier results" above). Later versions are ahead at 16M, but the published one loses that lead at 32M. Whether the new version keeps its lead at 32M is being tested now.

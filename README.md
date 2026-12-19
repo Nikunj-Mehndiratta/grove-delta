@@ -21,12 +21,17 @@ A new version of Grove against GPT-2 trained with Muon, at equal total parameter
 
 | Size | GPT-2 + Muon | New Grove | Seeds (GPT-2 / Grove) |
 |---|---|---|---|
-| 16M | 1.4370 | **1.3803** | 3 / 3 |
+| 16M | 1.4370 | **1.3621** | 3 / 3 |
 | 32M | 1.3681 | **1.3019** | 3 / 3 |
 
-At 32M a Llama-style transformer (rotary positions, SwiGLU, RMSNorm, Muon, its own learning-rate sweep, same budget and data) scores 1.3366 over 3 seeds, so Grove is also 0.035 ahead of it.
+Grove is also ahead of a Llama-style transformer (rotary positions, SwiGLU, RMSNorm, Muon, its own learning-rate sweep, same budget and data), 3 seeds each:
 
-The 32M version includes one more improvement than the 16M one. Grove is slower to train: about 3.6× as long as GPT-2 at 32M. Its code is not published yet. Results, a short explanation and limits: [RESULTS_2026-12-16.md](RESULTS_2026-12-16.md).
+| Size | Llama-style + Muon | New Grove | Grove's lead |
+|---|---|---|---|
+| 16M | 1.4013 | **1.3621** | −0.039 |
+| 32M | 1.3366 | **1.3019** | −0.035 |
+
+Grove is slower to train: about 3.6× as long as GPT-2 at 32M. Its code is not published yet. Results, a short explanation and limits: [RESULTS_2026-12-16.md](RESULTS_2026-12-16.md).
 
 ## Earlier results
 
@@ -77,4 +82,4 @@ Tests (CPU): `python -m gpt2.smoke`, `python -m gpt2.test_recall`, `python -m gp
 
 ## Status
 
-This is research in progress. The first versions of Grove-Delta lost to GPT-2 at matched size and data ("Earlier results" above). Later versions are ahead at 16M, but the published one loses that lead at 32M. The new version is also ahead at 32M (3 seeds each), against GPT-2 and against a Llama-style transformer. Larger sizes and equal training time have not been tested.
+This is research in progress. The first versions of Grove-Delta lost to GPT-2 at matched size and data ("Earlier results" above). Later versions are ahead at 16M, but the published one loses that lead at 32M. The new version is ahead at 16M and 32M (3 seeds each), against GPT-2 and against a Llama-style transformer. Larger sizes and equal training time have not been tested.
